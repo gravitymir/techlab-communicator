@@ -18,6 +18,31 @@ pub const DEFAULT_AGENT_TTL_SECS: u64 = 30;
 /// Cap on remembered jobs so the board can't grow without bound.
 pub const JOB_LIMIT: usize = 500;
 
+/// How long a claimed job survives without a heartbeat from its claimer before
+/// it goes back on the board, unless overridden by JOB_LEASE_SECS.
+pub const DEFAULT_JOB_LEASE_SECS: u64 = 120;
+
+/// A claimed job whose claimer vanished (unknown after a server restart, or
+/// silent for longer than the lease) should be reopened for someone else.
+/// `claimer_last_seen` is None when the claimer is not in the registry.
+pub fn claim_expired(job: &Job, claimer_last_seen: Option<u64>, now_ms: u64, lease_ms: u64) -> bool {
+    if job.status != "claimed" {
+        return false;
+    }
+    match claimer_last_seen {
+        None => now_ms.saturating_sub(job.updated_ms) > lease_ms,
+        Some(seen) => now_ms.saturating_sub(seen) > lease_ms,
+    }
+}
+
+/// Index of the job to evict when the board is full: the oldest finished job,
+/// or the oldest job at all if nothing is finished.
+pub fn eviction_index(jobs: &[Job]) -> usize {
+    jobs.iter()
+        .position(|j| j.status == "done" || j.status == "failed")
+        .unwrap_or(0)
+}
+
 /// A machine or bot known to the server.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Agent {
@@ -102,6 +127,46 @@ pub fn safe_name(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn job(status: &str, updated_ms: u64) -> Job {
+        Job {
+            id: "j".into(),
+            title: "t".into(),
+            payload: serde_json::Value::Null,
+            from_agent: String::new(),
+            from_address: String::new(),
+            target_role: None,
+            status: status.into(),
+            claimed_by: Some("a".into()),
+            result: serde_json::Value::Null,
+            file_id: None,
+            created_ms: 0,
+            updated_ms,
+        }
+    }
+
+    #[test]
+    fn claim_expires_only_for_silent_claimers() {
+        let lease = 120_000;
+        // Claimer heartbeating recently: keep the claim, however old it is.
+        assert!(!claim_expired(&job("claimed", 0), Some(1_000_000), 1_050_000, lease));
+        // Claimer silent past the lease: reopen.
+        assert!(claim_expired(&job("claimed", 0), Some(800_000), 1_000_000, lease));
+        // Claimer unknown (server restarted): wait a lease from the claim time.
+        assert!(!claim_expired(&job("claimed", 950_000), None, 1_000_000, lease));
+        assert!(claim_expired(&job("claimed", 800_000), None, 1_000_000, lease));
+        // Only claimed jobs expire.
+        assert!(!claim_expired(&job("open", 0), None, 1_000_000, lease));
+        assert!(!claim_expired(&job("done", 0), None, 1_000_000, lease));
+    }
+
+    #[test]
+    fn eviction_prefers_finished_jobs() {
+        let jobs = vec![job("open", 0), job("claimed", 0), job("done", 0), job("failed", 0)];
+        assert_eq!(eviction_index(&jobs), 2);
+        let busy = vec![job("open", 0), job("claimed", 0)];
+        assert_eq!(eviction_index(&busy), 0);
+    }
 
     #[test]
     fn safe_name_strips_paths_and_junk() {

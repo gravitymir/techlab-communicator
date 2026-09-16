@@ -17,7 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -112,6 +112,10 @@ struct AppState {
     agent_ttl_ms: u64,
     /// Job board.
     jobs: Mutex<Vec<agents::Job>>,
+    /// How long a claimed job may go without a heartbeat from its claimer (ms).
+    job_lease_ms: u64,
+    /// Allow issuing API keys to any client, not just the server machine itself.
+    open_keys: bool,
     /// Relayed file metadata (bytes live under data_dir/files/<id>).
     files: Mutex<Vec<agents::FileMeta>>,
     /// Where everything is persisted as JSON.
@@ -145,6 +149,34 @@ impl AppState {
 
     fn files_dir(&self) -> PathBuf {
         self.data_dir.join("files")
+    }
+
+    /// Put claimed jobs back on the board when their claimer stopped
+    /// heartbeating (crashed, asleep, unplugged). Checked lazily whenever the
+    /// board is read or claimed, so no background task is needed.
+    fn requeue_expired_jobs(&self) {
+        let now = now_ms();
+        let seen: HashMap<String, u64> = self
+            .agents
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, a)| (id.clone(), a.last_seen))
+            .collect();
+        let mut changed = false;
+        for job in self.jobs.lock().unwrap().iter_mut() {
+            let claimer_seen = job.claimed_by.as_ref().and_then(|id| seen.get(id).copied());
+            if agents::claim_expired(job, claimer_seen, now, self.job_lease_ms) {
+                println!("job {} ({}) requeued: claimer went silent", job.id, job.title);
+                job.status = "open".to_string();
+                job.claimed_by = None;
+                job.updated_ms = now;
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_jobs();
+        }
     }
 
     fn save_jobs(&self) {
@@ -380,15 +412,25 @@ async fn post_message(
     (StatusCode::CREATED, Json(msg)).into_response()
 }
 
-/// Issue a fresh API key. In a real deployment this would be behind auth;
-/// for now it's open so you can bootstrap a bot quickly.
-async fn create_key(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+/// Issue a fresh API key. Only requests from the server machine itself are
+/// served (hand the key to other machines out of band), unless OPEN_KEYS=1.
+async fn create_key(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> Response {
+    if !state.open_keys && !peer.ip().is_loopback() {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "ключи выдаются только с машины сервера (или запусти с OPEN_KEYS=1)",
+        );
+    }
     let key = uuid::Uuid::new_v4().to_string().replace('-', "");
     state.add_key(key.clone());
     (
         StatusCode::CREATED,
         Json(serde_json::json!({ "api_key": key })),
     )
+        .into_response()
 }
 
 // ---------- authentication ----------
@@ -924,7 +966,8 @@ async fn job_post(
         let mut jobs = state.jobs.lock().unwrap();
         jobs.push(job.clone());
         while jobs.len() > agents::JOB_LIMIT {
-            jobs.remove(0);
+            let evict = agents::eviction_index(&jobs);
+            jobs.remove(evict);
         }
     }
     state.save_jobs();
@@ -940,6 +983,7 @@ async fn job_list(
     if !api_key_ok(&state, &headers) {
         return json_error(StatusCode::UNAUTHORIZED, "нужен X-Api-Key");
     }
+    state.requeue_expired_jobs();
     let jobs = state.jobs.lock().unwrap();
     let list: Vec<&agents::Job> = jobs
         .iter()
@@ -964,6 +1008,7 @@ async fn job_get(
     if !api_key_ok(&state, &headers) {
         return json_error(StatusCode::UNAUTHORIZED, "нужен X-Api-Key");
     }
+    state.requeue_expired_jobs();
     match state.jobs.lock().unwrap().iter().find(|j| j.id == id) {
         Some(j) => Json(j.clone()).into_response(),
         None => json_error(StatusCode::NOT_FOUND, "задача не найдена"),
@@ -981,6 +1026,8 @@ async fn job_claim(
     if !api_key_ok(&state, &headers) {
         return json_error(StatusCode::UNAUTHORIZED, "нужен X-Api-Key");
     }
+
+    state.requeue_expired_jobs();
 
     // Look up the claiming agent's role first (separate lock, then released).
     let agent_role = match state.agents.lock().unwrap().get(&body.agent_id) {
@@ -1273,6 +1320,14 @@ async fn main() {
         .unwrap_or(agents::DEFAULT_AGENT_TTL_SECS)
         * 1000;
 
+    // How long a claimed job survives a silent claimer before it is reopened.
+    let job_lease_ms = std::env::var("JOB_LEASE_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(agents::DEFAULT_JOB_LEASE_SECS)
+        * 1000;
+    let open_keys = std::env::var("OPEN_KEYS").map(|v| v == "1").unwrap_or(false);
+
     // WebAuthn relying-party id — the effective domain the browser is on.
     // Defaults to "localhost" (dev); set RP_ID when serving from a real domain.
     let rp_id = std::env::var("RP_ID").unwrap_or_else(|_| "localhost".to_string());
@@ -1290,6 +1345,8 @@ async fn main() {
         agents: Mutex::new(HashMap::new()),
         agent_ttl_ms,
         jobs: Mutex::new(jobs),
+        job_lease_ms,
+        open_keys,
         files: Mutex::new(files),
         data_dir,
     });
@@ -1345,8 +1402,10 @@ async fn main() {
     println!("  auth api  : /api/register  /api/login  /api/logout  /api/me");
     println!("  passkeys  : /api/passkey/{{list,register/*,login/*,delete}}");
     println!("  agents    : /api/agents  /api/jobs  /api/files  (X-Api-Key)");
-    println!("  http api  : /api/health  /api/messages  /api/keys");
+    println!("  http api  : /api/health  /api/messages  /api/keys (localhost only)");
 
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-    axum::serve(listener, app).await.unwrap();
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .await
+        .unwrap();
 }

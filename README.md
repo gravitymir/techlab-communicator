@@ -36,7 +36,7 @@ DATA_DIR=/var/lib/techlab cargo run
 | POST  | `/api/logout`    | Завершить сессию (`Authorization: Bearer <token>`).   |
 | GET   | `/api/me`        | Кто я по токену → `{username}` (или 401).             |
 | —     | `/api/passkey/*` | Passkeys: `list`, `register/start`+`finish`, `login/start`+`finish`, `delete`. |
-| POST  | `/api/keys`      | Выдать новый API-ключ. Ответ: `{ "api_key": "…" }`.   |
+| POST  | `/api/keys`      | Выдать новый API-ключ. Ответ: `{ "api_key": "…" }`. Только с машины сервера (localhost), либо `OPEN_KEYS=1`. |
 | GET   | `/api/messages`  | Последние сообщения (история) в JSON.                 |
 | POST  | `/api/messages`  | Отправить сообщение ботом. Требует заголовок `X-Api-Key`. |
 | GET   | `/ws?token=…`    | WebSocket (нужен токен сессии). Клиент шлёт `{text}`, получает поток сообщений. |
@@ -126,6 +126,10 @@ curl -s -H "X-Api-Key: $KEY" -X POST $B/api/jobs/<JOB_ID>/done \
 Агент должен раз в ~10–20с слать `POST /api/agents/heartbeat {agent_id}`, иначе
 через `AGENT_TTL_SECS` (30 по умолчанию) он станет `online:false`.
 
+Если агент, взявший задачу, молчит дольше `JOB_LEASE_SECS` (120 по умолчанию) —
+упал, уснул, выдернули из сети — задача сама возвращается на доску (`open`) и её
+может забрать другой. Проверяется лениво при чтении доски и при `claim`.
+
 ## Passkeys
 
 В настройках (⚙, после входа паролем) можно добавить passkey, дальше входить по
@@ -137,6 +141,6 @@ curl -s -H "X-Api-Key: $KEY" -X POST $B/api/jobs/<JOB_ID>/done \
 - Готовый клиент-агент (скрипт/бинарник): heartbeat в фоне, polling+claim, прямое скачивание.
 - Комнаты / каналы вместо одного общего чата.
 - HTTPS (нужен для passkey с телефона).
-- Закрыть `/api/keys` за аккаунтом (сейчас ключ может выпустить кто угодно).
+- Выдача ключей через аккаунт (сейчас — только с машины сервера).
 - Загрузка файлов / изображений.
 - Мобильные клиенты — подключаются к тому же `/ws` и HTTP API.
