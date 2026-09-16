@@ -1,0 +1,572 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Techlab Communicator</title>
+  <style>
+    :root {
+      --bg: #f5f6f8;
+      --panel: #ffffff;
+      --panel-2: #eceef2;
+      --line: #d8dbe0;
+      --text: #1b1f27;
+      --muted: #6b7280;
+      --accent: #2b6cff;
+      --me: #2b6cff;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+      font-size: 18px;
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      padding: 14px 18px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--line);
+      display: flex;
+      align-items: center;
+      gap: 16px;
+    }
+    header h1 { font-size: 20px; margin: 0; font-weight: 600; }
+    .me-box { margin-left: auto; display: flex; align-items: center; gap: 10px; font-size: 15px; }
+    .me-box .who { font-weight: 600; }
+    .status { font-size: 14px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #b7bcc6; }
+    .dot.on { background: #35c759; }
+    #messages {
+      flex: 1;
+      overflow-y: auto;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      width: 100%;
+      max-width: 900px;
+      margin: 0 auto;
+    }
+    .msg { max-width: 70%; padding: 9px 14px; border-radius: 12px; background: var(--panel-2); border: 1px solid var(--line); }
+    .msg.me { align-self: flex-end; background: var(--me); border-color: var(--me); color: #fff; }
+    .msg .meta { font-size: 13px; color: var(--muted); margin-bottom: 3px; display: flex; gap: 8px; }
+    .msg.me .meta { color: #dbe6ff; }
+    .msg .tag { font-size: 12px; padding: 0 6px; border-radius: 6px; background: #d5dbe6; color: #475569; }
+    .msg .body { white-space: pre-wrap; word-break: break-word; }
+    footer {
+      padding: 12px;
+      background: var(--panel);
+      border-top: 1px solid var(--line);
+      display: flex;
+      gap: 8px;
+      width: 100%;
+      max-width: 900px;
+      margin: 0 auto;
+    }
+    input, button { font: inherit; border-radius: 10px; border: 1px solid var(--line); }
+    #text { flex: 1; padding: 10px 12px; background: var(--panel-2); color: var(--text); }
+    #text:focus { outline: none; border-color: var(--accent); }
+    button {
+      padding: 10px 18px; background: var(--accent); color: #fff; border: none; cursor: pointer; font-weight: 600;
+    }
+    button:disabled { opacity: .5; cursor: default; }
+    .link { background: none; color: var(--muted); border: none; padding: 4px 6px; font-weight: 500; cursor: pointer; }
+    .link:hover { color: var(--text); }
+
+    /* --- login / register overlay --- */
+    .auth-overlay {
+      position: fixed; inset: 0; z-index: 10;
+      background: var(--bg);
+      display: flex; align-items: center; justify-content: center;
+      padding: 20px;
+    }
+    .auth-card {
+      width: 100%; max-width: 360px;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      padding: 26px 24px;
+      display: flex; flex-direction: column; gap: 12px;
+      box-shadow: 0 10px 40px rgba(0,0,0,.08);
+    }
+    .auth-card h2 { margin: 0; font-size: 22px; }
+    .auth-card .sub { margin: 0 0 6px; color: var(--muted); font-size: 15px; }
+    .auth-card input { padding: 11px 12px; background: var(--panel-2); color: var(--text); }
+    .auth-card input:focus { outline: none; border-color: var(--accent); }
+    .auth-actions { display: flex; gap: 8px; margin-top: 4px; }
+    .auth-actions button { flex: 1; }
+    .auth-actions .secondary { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); }
+    .auth-error { color: #d13b3b; font-size: 14px; min-height: 18px; }
+    .auth-sep { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 14px; margin: 2px 0; }
+    .auth-sep::before, .auth-sep::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+    .pk-btn { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); }
+
+    /* --- settings modal --- */
+    .modal-overlay {
+      position: fixed; inset: 0; z-index: 20;
+      background: rgba(20,24,31,.35);
+      display: flex; align-items: center; justify-content: center;
+      padding: 20px;
+    }
+    .modal-card {
+      width: 100%; max-width: 460px;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      padding: 22px 22px;
+      box-shadow: 0 10px 40px rgba(0,0,0,.12);
+    }
+    .modal-head { display: flex; align-items: center; margin-bottom: 4px; }
+    .modal-head h2 { margin: 0; font-size: 20px; }
+    .modal-head .link { margin-left: auto; font-size: 18px; }
+    .modal-card h3 { margin: 16px 0 2px; font-size: 16px; }
+    .modal-card .sub { margin: 0 0 12px; color: var(--muted); font-size: 14px; }
+    .pk-list { list-style: none; margin: 0 0 12px; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+    .pk-list li { display: flex; align-items: center; gap: 10px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; font-size: 15px; }
+    .pk-list .pk-name { font-weight: 600; }
+    .pk-list .pk-date { color: var(--muted); font-size: 13px; margin-left: auto; }
+    .pk-list .pk-del { color: #d13b3b; }
+    .pk-empty { color: var(--muted); font-size: 14px; margin: 0 0 12px; }
+    .pk-add { display: flex; gap: 8px; }
+    .pk-add input { flex: 1; padding: 10px 12px; background: var(--panel-2); color: var(--text); }
+    .pk-add input:focus { outline: none; border-color: var(--accent); }
+    .pk-msg { font-size: 14px; min-height: 18px; margin-top: 8px; }
+    .pk-msg.err { color: #d13b3b; }
+    .pk-msg.ok { color: #1e9e57; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Techlab Communicator</h1>
+    <div class="me-box" id="meBox" style="display:none">
+      <span class="who" id="userLabel"></span>
+      <button class="link" id="settingsBtn">⚙ Настройки</button>
+      <button class="link" id="logout">Выйти</button>
+      <span class="status"><span class="dot" id="dot"></span><span id="statusText">подключение…</span></span>
+    </div>
+  </header>
+
+  <div id="messages"></div>
+
+  <footer>
+    <input id="text" placeholder="Сообщение…" autocomplete="off" />
+    <button id="send" disabled>Отправить</button>
+  </footer>
+
+  <!-- login / register screen -->
+  <div class="auth-overlay" id="auth">
+    <form class="auth-card" id="authForm">
+      <h2>Techlab Communicator</h2>
+      <p class="sub">Войдите или создайте аккаунт — имя и пароль один раз.</p>
+      <input id="authUser" placeholder="Имя" autocomplete="username" />
+      <input id="authPass" type="password" placeholder="Пароль" autocomplete="current-password" />
+      <div class="auth-error" id="authError"></div>
+      <div class="auth-actions">
+        <button type="submit" id="loginBtn">Войти</button>
+        <button type="button" class="secondary" id="registerBtn">Создать аккаунт</button>
+      </div>
+      <div class="auth-sep" id="passkeySep">или</div>
+      <button type="button" class="pk-btn" id="passkeyLoginBtn">🔑 Войти по passkey</button>
+    </form>
+  </div>
+
+  <!-- settings (passkeys) -->
+  <div class="modal-overlay" id="settings" style="display:none">
+    <div class="modal-card">
+      <div class="modal-head"><h2>Настройки</h2><button class="link" id="settingsClose">✕</button></div>
+      <h3>Passkeys</h3>
+      <p class="sub">Вход по отпечатку / лицу / PIN без пароля. Можно добавить несколько устройств; пароль остаётся как запасной.</p>
+      <ul class="pk-list" id="passkeyList"></ul>
+      <div class="pk-add">
+        <input id="passkeyLabel" placeholder="Название (напр. этот ноутбук)" autocomplete="off" />
+        <button id="passkeyAddBtn">Добавить passkey</button>
+      </div>
+      <div class="pk-msg" id="passkeyMsg"></div>
+    </div>
+  </div>
+
+  <script>
+    const messagesEl = document.getElementById("messages");
+    const textEl = document.getElementById("text");
+    const sendBtn = document.getElementById("send");
+    const dot = document.getElementById("dot");
+    const statusText = document.getElementById("statusText");
+    const meBox = document.getElementById("meBox");
+    const userLabel = document.getElementById("userLabel");
+    const logoutBtn = document.getElementById("logout");
+
+    const authOverlay = document.getElementById("auth");
+    const authForm = document.getElementById("authForm");
+    const authUser = document.getElementById("authUser");
+    const authPass = document.getElementById("authPass");
+    const authError = document.getElementById("authError");
+    const registerBtn = document.getElementById("registerBtn");
+
+    let token = localStorage.getItem("tc_token") || null;
+    let username = localStorage.getItem("tc_user") || null;
+    let ws = null;
+    let connected = false;
+
+    // ---------- send button state ----------
+    function updateSendState() {
+      sendBtn.disabled = !(connected && textEl.value.trim().length > 0);
+    }
+    textEl.addEventListener("input", updateSendState);
+
+    // ---------- rendering ----------
+    function fmtTime(ts) {
+      const d = new Date(ts);
+      return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "UTC" }) + " UTC";
+    }
+
+    function addMessage(m) {
+      const mine = m.author && m.author === username;
+      const el = document.createElement("div");
+      el.className = "msg" + (mine ? " me" : "");
+      const meta = document.createElement("div");
+      meta.className = "meta";
+      const who = document.createElement("span");
+      who.textContent = m.author;
+      meta.appendChild(who);
+      if (m.source === "api") {
+        const tag = document.createElement("span");
+        tag.className = "tag";
+        tag.textContent = "bot";
+        meta.appendChild(tag);
+      }
+      const time = document.createElement("span");
+      time.textContent = fmtTime(m.ts);
+      meta.appendChild(time);
+      const body = document.createElement("div");
+      body.className = "body";
+      body.textContent = m.text;
+      el.appendChild(meta);
+      el.appendChild(body);
+      messagesEl.appendChild(el);
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+
+    // ---------- WebSocket ----------
+    function connect() {
+      if (!token) return;
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      ws = new WebSocket(`${proto}://${location.host}/ws?token=${encodeURIComponent(token)}`);
+
+      ws.onopen = () => {
+        dot.classList.add("on");
+        statusText.textContent = "онлайн";
+        connected = true;
+        updateSendState();
+      };
+      ws.onmessage = (ev) => {
+        try { addMessage(JSON.parse(ev.data)); } catch (_) {}
+      };
+      ws.onclose = () => {
+        dot.classList.remove("on");
+        connected = false;
+        updateSendState();
+        if (!token) return; // deliberately logged out
+        statusText.textContent = "переподключение…";
+        // Before retrying, make sure the session is still valid.
+        fetch("/api/me", { headers: authHeader() })
+          .then((r) => {
+            if (r.status === 401) sessionExpired();
+            else setTimeout(connect, 1500);
+          })
+          .catch(() => setTimeout(connect, 1500));
+      };
+      ws.onerror = () => ws.close();
+    }
+
+    function send() {
+      const text = textEl.value.trim();
+      if (!text || !ws || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ text }));
+      textEl.value = "";
+      updateSendState();
+      textEl.focus();
+    }
+
+    sendBtn.addEventListener("click", send);
+    textEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+    });
+
+    // ---------- auth ----------
+    function authHeader() {
+      return token ? { Authorization: "Bearer " + token } : {};
+    }
+
+    function showAuth(message) {
+      authOverlay.style.display = "flex";
+      meBox.style.display = "none";
+      authError.textContent = message || "";
+      authPass.value = "";
+      authUser.focus();
+    }
+
+    function onLoggedIn() {
+      authOverlay.style.display = "none";
+      meBox.style.display = "flex";
+      userLabel.textContent = username;
+      statusText.textContent = "подключение…";
+      connect();
+    }
+
+    function sessionExpired() {
+      token = null;
+      username = null;
+      localStorage.removeItem("tc_token");
+      localStorage.removeItem("tc_user");
+      messagesEl.innerHTML = "";
+      showAuth("Сессия истекла — войдите снова.");
+    }
+
+    async function doAuth(kind) {
+      const u = authUser.value.trim();
+      const p = authPass.value;
+      if (!u || !p) { authError.textContent = "Введите имя и пароль."; return; }
+      authError.textContent = "";
+      let res;
+      try {
+        res = await fetch("/api/" + kind, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username: u, password: p }),
+        });
+      } catch (_) {
+        authError.textContent = "Нет связи с сервером.";
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        authError.textContent = data.error || "Не удалось войти.";
+        return;
+      }
+      token = data.token;
+      username = data.username;
+      localStorage.setItem("tc_token", token);
+      localStorage.setItem("tc_user", username);
+      onLoggedIn();
+    }
+
+    authForm.addEventListener("submit", (e) => { e.preventDefault(); doAuth("login"); });
+    registerBtn.addEventListener("click", () => doAuth("register"));
+
+    logoutBtn.addEventListener("click", async () => {
+      const old = token;
+      token = null;
+      username = null;
+      localStorage.removeItem("tc_token");
+      localStorage.removeItem("tc_user");
+      connected = false;
+      updateSendState();
+      if (ws) { try { ws.close(); } catch (_) {} }
+      messagesEl.innerHTML = "";
+      try {
+        await fetch("/api/logout", { method: "POST", headers: { Authorization: "Bearer " + old } });
+      } catch (_) {}
+      showAuth();
+    });
+
+    // ---------- passkeys (WebAuthn) ----------
+    const PK_SUPPORTED = typeof window.PublicKeyCredential !== "undefined";
+    const settingsBtn = document.getElementById("settingsBtn");
+    const settingsModal = document.getElementById("settings");
+    const settingsClose = document.getElementById("settingsClose");
+    const passkeyList = document.getElementById("passkeyList");
+    const passkeyLabel = document.getElementById("passkeyLabel");
+    const passkeyAddBtn = document.getElementById("passkeyAddBtn");
+    const passkeyMsg = document.getElementById("passkeyMsg");
+    const passkeyLoginBtn = document.getElementById("passkeyLoginBtn");
+    const passkeySep = document.getElementById("passkeySep");
+
+    if (!PK_SUPPORTED) {
+      passkeyLoginBtn.style.display = "none";
+      passkeySep.style.display = "none";
+    }
+
+    function b64urlToBuf(s) {
+      s = s.replace(/-/g, "+").replace(/_/g, "/");
+      const pad = s.length % 4 ? "=".repeat(4 - (s.length % 4)) : "";
+      const bin = atob(s + pad);
+      const buf = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
+      return buf.buffer;
+    }
+    function bufToB64url(buf) {
+      const bytes = new Uint8Array(buf);
+      let bin = "";
+      for (const b of bytes) bin += String.fromCharCode(b);
+      return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    }
+
+    function setPkMsg(text, kind) {
+      passkeyMsg.textContent = text || "";
+      passkeyMsg.className = "pk-msg" + (kind ? " " + kind : "");
+    }
+
+    async function loadPasskeys() {
+      passkeyList.innerHTML = "";
+      let res;
+      try { res = await fetch("/api/passkey/list", { headers: authHeader() }); }
+      catch (_) { return; }
+      if (!res.ok) return;
+      const list = await res.json().catch(() => []);
+      if (!list.length) {
+        const li = document.createElement("li");
+        li.className = "pk-empty";
+        li.textContent = "Пока нет ни одного passkey.";
+        passkeyList.appendChild(li);
+        return;
+      }
+      for (const pk of list) {
+        const li = document.createElement("li");
+        const name = document.createElement("span");
+        name.className = "pk-name";
+        name.textContent = pk.label || "passkey";
+        const date = document.createElement("span");
+        date.className = "pk-date";
+        date.textContent = new Date(pk.created_ms).toLocaleDateString();
+        const del = document.createElement("button");
+        del.className = "link pk-del";
+        del.textContent = "Удалить";
+        del.addEventListener("click", () => deletePasskey(pk.cred_id));
+        li.appendChild(name);
+        li.appendChild(date);
+        li.appendChild(del);
+        passkeyList.appendChild(li);
+      }
+    }
+
+    async function deletePasskey(credId) {
+      try {
+        await fetch("/api/passkey/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...authHeader() },
+          body: JSON.stringify({ cred_id: credId }),
+        });
+      } catch (_) {}
+      loadPasskeys();
+    }
+
+    async function addPasskey() {
+      if (!PK_SUPPORTED) { setPkMsg("Браузер не поддерживает passkey.", "err"); return; }
+      setPkMsg("Следуй подсказке системы…", "");
+      let res;
+      try { res = await fetch("/api/passkey/register/start", { method: "POST", headers: authHeader() }); }
+      catch (_) { setPkMsg("Нет связи с сервером.", "err"); return; }
+      if (!res.ok) { setPkMsg("Не удалось начать регистрацию.", "err"); return; }
+      const { flow, publicKey } = await res.json();
+      publicKey.challenge = b64urlToBuf(publicKey.challenge);
+      publicKey.user.id = b64urlToBuf(publicKey.user.id);
+      if (publicKey.excludeCredentials) publicKey.excludeCredentials.forEach((c) => (c.id = b64urlToBuf(c.id)));
+      let cred;
+      try { cred = await navigator.credentials.create({ publicKey }); }
+      catch (e) { setPkMsg("Отменено или ошибка: " + e.message, "err"); return; }
+      const payload = {
+        id: cred.id,
+        rawId: bufToB64url(cred.rawId),
+        type: cred.type,
+        response: {
+          attestationObject: bufToB64url(cred.response.attestationObject),
+          clientDataJSON: bufToB64url(cred.response.clientDataJSON),
+        },
+      };
+      let fin;
+      try {
+        fin = await fetch("/api/passkey/register/finish", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...authHeader() },
+          body: JSON.stringify({ flow, credential: payload, label: passkeyLabel.value.trim() }),
+        });
+      } catch (_) { setPkMsg("Нет связи с сервером.", "err"); return; }
+      if (fin.ok) {
+        setPkMsg("Passkey добавлен ✓", "ok");
+        passkeyLabel.value = "";
+        loadPasskeys();
+      } else {
+        const d = await fin.json().catch(() => ({}));
+        setPkMsg(d.error || "Не удалось сохранить passkey.", "err");
+      }
+    }
+
+    async function passkeyLogin() {
+      if (!PK_SUPPORTED) { authError.textContent = "Браузер не поддерживает passkey."; return; }
+      const u = authUser.value.trim();
+      if (!u) { authError.textContent = "Введите имя для входа по passkey."; return; }
+      authError.textContent = "";
+      let res;
+      try {
+        res = await fetch("/api/passkey/login/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username: u }),
+        });
+      } catch (_) { authError.textContent = "Нет связи с сервером."; return; }
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        authError.textContent = d.error || "Нет passkey для этого имени.";
+        return;
+      }
+      const { flow, publicKey } = await res.json();
+      publicKey.challenge = b64urlToBuf(publicKey.challenge);
+      if (publicKey.allowCredentials) publicKey.allowCredentials.forEach((c) => (c.id = b64urlToBuf(c.id)));
+      let cred;
+      try { cred = await navigator.credentials.get({ publicKey }); }
+      catch (e) { authError.textContent = "Отменено или ошибка: " + e.message; return; }
+      const payload = {
+        id: cred.id,
+        rawId: bufToB64url(cred.rawId),
+        type: cred.type,
+        response: {
+          authenticatorData: bufToB64url(cred.response.authenticatorData),
+          clientDataJSON: bufToB64url(cred.response.clientDataJSON),
+          signature: bufToB64url(cred.response.signature),
+          userHandle: cred.response.userHandle ? bufToB64url(cred.response.userHandle) : null,
+        },
+      };
+      let fin;
+      try {
+        fin = await fetch("/api/passkey/login/finish", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ flow, credential: payload }),
+        });
+      } catch (_) { authError.textContent = "Нет связи с сервером."; return; }
+      const data = await fin.json().catch(() => ({}));
+      if (!fin.ok) { authError.textContent = data.error || "Не удалось войти по passkey."; return; }
+      token = data.token;
+      username = data.username;
+      localStorage.setItem("tc_token", token);
+      localStorage.setItem("tc_user", username);
+      onLoggedIn();
+    }
+
+    settingsBtn.addEventListener("click", () => {
+      setPkMsg("", "");
+      passkeyLabel.value = "";
+      settingsModal.style.display = "flex";
+      loadPasskeys();
+    });
+    settingsClose.addEventListener("click", () => (settingsModal.style.display = "none"));
+    settingsModal.addEventListener("click", (e) => { if (e.target === settingsModal) settingsModal.style.display = "none"; });
+    passkeyAddBtn.addEventListener("click", addPasskey);
+    passkeyLoginBtn.addEventListener("click", passkeyLogin);
+
+    // ---------- boot ----------
+    if (token && username) {
+      // Validate the stored token before trusting it.
+      fetch("/api/me", { headers: authHeader() })
+        .then((r) => { if (r.ok) onLoggedIn(); else sessionExpired(); })
+        .catch(() => showAuth("Нет связи с сервером."));
+    } else {
+      showAuth();
+    }
+  </script>
+</body>
+</html>

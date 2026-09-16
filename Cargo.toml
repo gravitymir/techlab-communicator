@@ -1,0 +1,20 @@
+[package]
+name = "techlab-communicator"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+axum = { version = "0.7", features = ["ws"] }
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["fs", "cors"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+futures-util = "0.3"
+uuid = { version = "1", features = ["v4"] }
+bcrypt = "0.19.3"
+p256 = { version = "0.14.0", features = ["ecdsa"] }
+ciborium = "0.2.2"
+sha2 = "0.11.0"
+getrandom = "0.4.3"
+base64 = "0.22"
+tokio-util = { version = "0.7.19", features = ["io"] }
