@@ -40,9 +40,15 @@ techlab-communicator/
 ├── PROJECT.md          ← этот файл
 ├── README.md           ← как запускать + описание API
 ├── src/
-│   ├── main.rs         ← весь сервер: HTTP-роуты, WebSocket, состояние
-│   ├── passkey.rs      ← WebAuthn: проверка регистрации/входа passkey + тесты
-│   └── agents.rs       ← координация агентов: структуры Agent/Job/FileMeta + тест
+│   ├── main.rs           ← запуск: загрузка снапшотов, роутер, порт
+│   ├── state.rs          ← AppState, сохранение JSON, общие помощники (json_error, now_ms, проверка ключа/сессии)
+│   ├── chat.rs           ← история, сообщения ботов, API-ключи, WebSocket
+│   ├── auth.rs           ← регистрация, вход, выход, /api/me
+│   ├── passkey_routes.rs ← маршруты passkey
+│   ├── passkey.rs        ← WebAuthn-криптография: проверка регистрации/входа + тесты
+│   ├── agents_api.rs     ← маршруты агентов и доски задач
+│   ├── agents.rs         ← данные Agent/Job/FileMeta и чистая логика (аренда задач) + тесты
+│   └── files.rs          ← релей файлов: загрузка / скачивание
 ├── public/
 │   └── index.html      ← веб-интерфейс: экран входа + чат (HTML+CSS+JS в одном файле)
 └── data/               ← JSON-снапшоты состояния (в .gitignore, создаётся сам)
