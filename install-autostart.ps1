@@ -2,15 +2,38 @@
 # at logon, hidden, via run-server.cmd. No admin rights needed.
 #
 #   .\install-autostart.ps1            install and start now
-#   .\install-autostart.ps1 -Remove    stop and remove
-param([switch]$Remove)
+#   .\install-autostart.ps1 -Stop      stop the server (e.g. before cargo build --release)
+#   .\install-autostart.ps1 -Start     start it again
+#   .\install-autostart.ps1 -Remove    stop and remove the task
+param([switch]$Remove, [switch]$Stop, [switch]$Start)
 
 $name = "Techlab Communicator"
 $root = $PSScriptRoot
 
-if ($Remove) {
+function Stop-Server {
+    # Stopping the task does not end the detached restart loop, so end it
+    # first (otherwise it brings the server straight back), then the server.
     Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+    Get-CimInstance Win32_Process |
+        Where-Object { $_.Name -eq "cmd.exe" -and $_.CommandLine -match "run-server\.cmd" } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Get-Process techlab-communicator -ErrorAction SilentlyContinue | Stop-Process -Force
+}
+
+if ($Stop) {
+    Stop-Server
+    "stopped '$name'"
+    return
+}
+
+if ($Start) {
+    Start-ScheduledTask -TaskName $name
+    "started '$name'"
+    return
+}
+
+if ($Remove) {
+    Stop-Server
     Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
     "removed '$name'"
     return

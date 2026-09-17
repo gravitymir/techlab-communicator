@@ -23,6 +23,9 @@
       background: var(--bg);
       color: var(--text);
       height: 100vh;
+      /* On phones 100vh is taller than the visible area (address bar), which
+         pushed the message box off-screen; dvh tracks what is actually visible. */
+      height: 100dvh;
       display: flex;
       flex-direction: column;
     }
@@ -76,6 +79,43 @@
     #attach { padding: 10px 12px; background: var(--panel-2); color: var(--text); border: 1px solid var(--line); font-size: 20px; line-height: 1; }
     body.dragging #messages { outline: 3px dashed var(--accent); outline-offset: -10px; }
     #text { min-width: 0; }
+    #messages { min-height: 0; }
+    header, .channels, footer { flex: none; }
+    footer { padding-bottom: max(12px, env(safe-area-inset-bottom)); }
+
+    /* --- channels --- */
+    .channels {
+      display: flex; gap: 6px; padding: 8px 12px; overflow-x: auto; background: var(--panel);
+      border-bottom: 1px solid var(--line); scrollbar-width: none;
+    }
+    .channels::-webkit-scrollbar { display: none; }
+    .chan {
+      flex: none; padding: 6px 12px; border-radius: 999px; background: var(--panel-2); color: var(--text);
+      border: 1px solid var(--line); font-weight: 500; font-size: 15px; display: flex; align-items: center; gap: 6px;
+    }
+    .chan.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .chan .badge { background: #e5484d; color: #fff; border-radius: 999px; font-size: 12px; padding: 0 6px; min-width: 18px; text-align: center; }
+    .chan.add { color: var(--muted); }
+    .chan.farm-tab { margin-left: auto; }
+
+    /* --- farm panel --- */
+    .farm { flex: 1; overflow-y: auto; padding: 18px; width: 100%; max-width: 900px; margin: 0 auto; }
+    .farm h2 { font-size: 18px; margin: 4px 0 10px; }
+    .farm h2:not(:first-child) { margin-top: 22px; }
+    .farm .empty { color: var(--muted); font-size: 15px; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; }
+    .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 4px; }
+    .card .title { font-weight: 600; display: flex; align-items: center; gap: 8px; }
+    .card .line { font-size: 14px; color: var(--muted); }
+    .card .line b { color: var(--text); font-weight: 600; }
+    .clip { margin-bottom: 10px; }
+    .progress { height: 10px; background: var(--panel-2); border-radius: 5px; overflow: hidden; margin: 6px 0 2px; }
+    .progress > div { height: 100%; background: var(--accent); }
+    .progress.done > div { background: #1e9e57; }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+    .chip { font-size: 13px; padding: 2px 8px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--line); }
+    .chip.claimed { background: #e8efff; border-color: #bcd0ff; }
+    .chip.failed { background: #fdecec; border-color: #f5c2c2; color: #b42318; }
     .send-icon { display: none; }
     @media (max-width: 600px) {
       body { font-size: 16px; }
@@ -181,7 +221,9 @@
     </div>
   </header>
 
+  <nav class="channels" id="channels" style="display:none"></nav>
   <div id="messages"></div>
+  <div class="farm" id="farm" style="display:none"></div>
   <div class="uploads" id="uploads"></div>
 
   <footer>
@@ -254,10 +296,128 @@
     // ---------- rendering ----------
     function fmtTime(ts) {
       const d = new Date(ts);
-      return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "UTC" }) + " UTC";
+      const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+      const sameDay = d.toDateString() === new Date().toDateString();
+      return sameDay ? time : d.toLocaleDateString([], { day: "numeric", month: "short" }) + " " + time;
+    }
+
+    // ---------- channels ----------
+    const DEFAULT_CHANNEL = "общий";
+    const channelsEl = document.getElementById("channels");
+    const farmEl = document.getElementById("farm");
+    const footerEl = document.querySelector("footer");
+    let channels = [DEFAULT_CHANNEL, "ферма"];
+    let current = localStorage.getItem("tc_channel") || DEFAULT_CHANNEL;
+    let view = localStorage.getItem("tc_view") === "farm" ? "farm" : "chat";
+    const store = [];            // every message received, all channels
+    const seen = new Set();      // message ids, so a reconnect's history replay isn't duplicated
+    const unread = {};
+    let historyUntil = 0;        // messages older than this are replayed history, not "new"
+
+    function addChannel(name) {
+      if (!channels.includes(name)) channels.push(name);
+    }
+
+    function renderChannels() {
+      channelsEl.innerHTML = "";
+      for (const name of channels) {
+        const b = document.createElement("button");
+        b.className = "chan" + (view === "chat" && name === current ? " active" : "");
+        b.textContent = "# " + name;
+        if (unread[name]) {
+          const badge = document.createElement("span");
+          badge.className = "badge";
+          badge.textContent = unread[name];
+          b.appendChild(badge);
+        }
+        b.addEventListener("click", () => openChannel(name));
+        channelsEl.appendChild(b);
+      }
+      const add = document.createElement("button");
+      add.className = "chan add";
+      add.textContent = "+ канал";
+      add.addEventListener("click", createChannel);
+      channelsEl.appendChild(add);
+      const farm = document.createElement("button");
+      farm.className = "chan farm-tab" + (view === "farm" ? " active" : "");
+      farm.textContent = "🛠 Ферма";
+      farm.addEventListener("click", openFarm);
+      channelsEl.appendChild(farm);
+    }
+
+    function openChannel(name) {
+      current = name;
+      view = "chat";
+      localStorage.setItem("tc_channel", name);
+      localStorage.setItem("tc_view", "chat");
+      unread[name] = 0;
+      showView();
+    }
+
+    function openFarm() {
+      view = "farm";
+      localStorage.setItem("tc_view", "farm");
+      showView();
+    }
+
+    function showView() {
+      const chat = view === "chat";
+      messagesEl.style.display = chat ? "flex" : "none";
+      uploadsEl.style.display = chat ? "flex" : "none";
+      footerEl.style.display = chat ? "flex" : "none";
+      farmEl.style.display = chat ? "none" : "block";
+      textEl.placeholder = "Сообщение в #" + current + "…";
+      if (chat) {
+        messagesEl.innerHTML = "";
+        for (const m of store) if (m.channel === current) messagesEl.appendChild(renderMessage(m));
+        messagesEl.scrollTop = messagesEl.scrollHeight;
+        stopFarm();
+      } else {
+        startFarm();
+      }
+      renderChannels();
+    }
+
+    async function loadChannels() {
+      try {
+        const res = await fetch("/api/channels", { headers: authHeader() });
+        if (res.ok) for (const name of await res.json()) addChannel(name);
+      } catch (_) {}
+      if (!channels.includes(current)) current = DEFAULT_CHANNEL;
+      renderChannels();
+    }
+
+    async function createChannel() {
+      const raw = prompt("Название канала (буквы, цифры, - или _):");
+      if (!raw) return;
+      const res = await fetch("/api/channels", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeader() },
+        body: JSON.stringify({ name: raw }),
+      }).catch(() => null);
+      const data = res ? await res.json().catch(() => ({})) : {};
+      if (!res || !res.ok) { alert(data.error || "Не удалось создать канал."); return; }
+      addChannel(data.name);
+      openChannel(data.name);
     }
 
     function addMessage(m) {
+      if (seen.has(m.id)) return;
+      seen.add(m.id);
+      m.channel = m.channel || DEFAULT_CHANNEL;
+      store.push(m);
+      if (!channels.includes(m.channel)) { addChannel(m.channel); renderChannels(); }
+      if (view === "chat" && m.channel === current) {
+        messagesEl.appendChild(renderMessage(m));
+        messagesEl.scrollTop = messagesEl.scrollHeight;
+      } else if (m.ts > historyUntil && m.author !== username) {
+        unread[m.channel] = (unread[m.channel] || 0) + 1;
+        renderChannels();
+      }
+      if (m.channel === "ферма" && view === "farm") refreshFarm();
+    }
+
+    function renderMessage(m) {
       const mine = m.author && m.author === username;
       const el = document.createElement("div");
       el.className = "msg" + (mine ? " me" : "");
@@ -283,8 +443,167 @@
         body.textContent = m.text;
         el.appendChild(body);
       }
-      messagesEl.appendChild(el);
-      messagesEl.scrollTop = messagesEl.scrollHeight;
+      return el;
+    }
+
+    // ---------- farm panel ----------
+    let farmTimer = null;
+
+    function startFarm() {
+      refreshFarm();
+      if (!farmTimer) farmTimer = setInterval(refreshFarm, 5000);
+    }
+
+    function stopFarm() {
+      clearInterval(farmTimer);
+      farmTimer = null;
+    }
+
+    function fmtDuration(sec) {
+      sec = Math.max(0, Math.round(sec));
+      const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60);
+      if (h) return `${h} ч ${m} мин`;
+      if (m) return `${m} мин`;
+      return `${sec} с`;
+    }
+
+    function el(tag, className, text) {
+      const e = document.createElement(tag);
+      if (className) e.className = className;
+      if (text !== undefined) e.textContent = text;
+      return e;
+    }
+
+    function line(label, value) {
+      const l = el("div", "line", label + " ");
+      l.appendChild(el("b", "", value));
+      return l;
+    }
+
+    async function refreshFarm() {
+      if (view !== "farm") return;
+      let data;
+      try {
+        const res = await fetch("/api/board", { headers: authHeader() });
+        if (res.status === 401) return sessionExpired();
+        data = await res.json();
+      } catch (_) {
+        farmEl.replaceChildren(el("div", "empty", "Нет связи с сервером."));
+        return;
+      }
+      farmEl.replaceChildren(...renderAgents(data), ...renderClips(data));
+    }
+
+    function chunkOf(job) {
+      const p = job.payload || {};
+      return p.clip && p.first && p.last ? p : null;
+    }
+
+    // Seconds per frame from each agent's most recent finished chunk.
+    function agentSpeeds(jobs) {
+      const speeds = {};
+      for (const job of [...jobs].sort((a, b) => a.updated_ms - b.updated_ms)) {
+        const r = job.result || {};
+        if (job.status === "done" && r.agent && r.seconds_per_frame) speeds[r.agent] = r.seconds_per_frame;
+      }
+      return speeds;
+    }
+
+    function renderAgents(data) {
+      const out = [el("h2", "", "Машины")];
+      if (!data.agents.length) {
+        out.push(el("div", "empty", "Ни одна машина сейчас не подключена. Агент фермы появится здесь сам."));
+        return out;
+      }
+      const speeds = agentSpeeds(data.jobs);
+      const cards = el("div", "cards");
+      for (const a of data.agents) {
+        const card = el("div", "card");
+        const title = el("div", "title");
+        const dot = el("span", "dot" + (a.online ? " on" : ""));
+        title.append(dot, el("span", "", a.name));
+        card.appendChild(title);
+        const job = data.jobs.find((j) => j.status === "claimed" && j.claimed_by === a.id);
+        if (!a.online) {
+          card.appendChild(line("не на связи", fmtDuration((data.now - a.last_seen) / 1000) + " назад"));
+        } else if (job) {
+          const c = chunkOf(job);
+          card.appendChild(line("считает", c ? `${c.clip}, кадры ${c.first}–${c.last}` : job.title));
+          card.appendChild(line("уже", fmtDuration((data.now - job.updated_ms) / 1000)));
+        } else {
+          card.appendChild(line("состояние", "свободна"));
+        }
+        if (speeds[a.name]) card.appendChild(line("скорость", speeds[a.name] + " с/кадр"));
+        cards.appendChild(card);
+      }
+      out.push(cards);
+      return out;
+    }
+
+    function renderClips(data) {
+      const out = [el("h2", "", "Ролики")];
+      const clips = new Map();
+      for (const job of data.jobs) {
+        const c = chunkOf(job);
+        if (!c) continue;
+        if (!clips.has(c.clip)) clips.set(c.clip, { name: c.clip, total: c.total, jobs: [], created: job.created_ms, updated: 0 });
+        const clip = clips.get(c.clip);
+        clip.jobs.push(job);
+        clip.created = Math.min(clip.created, job.created_ms);
+        clip.updated = Math.max(clip.updated, job.updated_ms);
+      }
+      if (!clips.size) {
+        out.push(el("div", "empty", "Пока ни одного ролика на доске."));
+        return out;
+      }
+
+      const speeds = agentSpeeds(data.jobs);
+      const agentName = Object.fromEntries(data.agents.map((a) => [a.id, a.name]));
+      const onlineNames = data.agents.filter((a) => a.online).map((a) => a.name);
+
+      const list = [...clips.values()].map((clip) => {
+        const frames = (j) => { const c = chunkOf(j); return c.last - c.first + 1; };
+        clip.doneFrames = clip.jobs.filter((j) => j.status === "done").reduce((s, j) => s + frames(j), 0);
+        clip.finished = clip.doneFrames >= clip.total && !clip.jobs.some((j) => j.status === "open" || j.status === "claimed");
+        return clip;
+      });
+      list.sort((a, b) => (a.finished - b.finished) || (b.created - a.created));
+
+      for (const clip of list.slice(0, 8)) {
+        const card = el("div", "card clip");
+        card.appendChild(el("div", "title", "🎬 " + clip.name));
+        const pct = Math.min(100, Math.round((clip.doneFrames / clip.total) * 100));
+        const bar = el("div", "progress" + (clip.finished ? " done" : ""));
+        const fill = el("div");
+        fill.style.width = pct + "%";
+        bar.appendChild(fill);
+        card.appendChild(bar);
+        card.appendChild(line("готово", `${clip.doneFrames} из ${clip.total} кадров (${pct}%)`));
+
+        if (clip.finished) {
+          card.appendChild(line("закончен", fmtTime(clip.updated) + ", заняло " + fmtDuration((clip.updated - clip.created) / 1000)));
+        } else {
+          // Throughput of the machines that are online and have a measured speed.
+          const perSecond = onlineNames.reduce((s, n) => s + (speeds[n] ? 1 / speeds[n] : 0), 0);
+          const remaining = clip.total - clip.doneFrames;
+          card.appendChild(line("идёт", fmtDuration((data.now - clip.created) / 1000)));
+          if (perSecond > 0) card.appendChild(line("осталось примерно", fmtDuration(remaining / perSecond)));
+        }
+
+        const counts = { open: 0, claimed: 0, done: 0, failed: 0 };
+        for (const j of clip.jobs) counts[j.status] = (counts[j.status] || 0) + 1;
+        const chips = el("div", "chips");
+        chips.appendChild(el("span", "chip", `пачек готово: ${counts.done}`));
+        if (counts.open) chips.appendChild(el("span", "chip", `в очереди: ${counts.open}`));
+        for (const j of clip.jobs.filter((j) => j.status === "claimed")) {
+          const c = chunkOf(j);
+          chips.appendChild(el("span", "chip claimed", `${agentName[j.claimed_by] || "?"}: ${c.first}–${c.last}`));
+        }
+        if (counts.failed) chips.appendChild(el("span", "chip failed", `сбоев: ${counts.failed}`));
+        card.appendChild(chips);
+        out.push(card);
+      }
+      return out;
     }
 
     // ---------- shared files ----------
@@ -367,7 +686,7 @@
         setTimeout(() => row.remove(), 6000);
       };
       const xhr = new XMLHttpRequest();
-      xhr.open("POST", `/api/chat/upload?name=${encodeURIComponent(name)}`);
+      xhr.open("POST", `/api/chat/upload?name=${encodeURIComponent(name)}&channel=${encodeURIComponent(current)}`);
       xhr.setRequestHeader("Authorization", "Bearer " + token);
       xhr.upload.onprogress = (e) => {
         if (e.lengthComputable) fill.style.width = Math.round((e.loaded / e.total) * 100) + "%";
@@ -425,6 +744,8 @@
       ws = new WebSocket(`${proto}://${location.host}/ws?token=${encodeURIComponent(token)}`);
 
       ws.onopen = () => {
+        // The server replays history right after connecting; don't count it as unread.
+        historyUntil = Date.now();
         dot.classList.add("on");
         statusText.textContent = "онлайн";
         connected = true;
@@ -453,7 +774,7 @@
     function send() {
       const text = textEl.value.trim();
       if (!text || !ws || ws.readyState !== WebSocket.OPEN) return;
-      ws.send(JSON.stringify({ text }));
+      ws.send(JSON.stringify({ text, channel: current }));
       textEl.value = "";
       updateSendState();
       textEl.focus();
@@ -480,9 +801,22 @@
     function onLoggedIn() {
       authOverlay.style.display = "none";
       meBox.style.display = "flex";
+      channelsEl.style.display = "flex";
       userLabel.textContent = username;
       statusText.textContent = "подключение…";
+      showView();
+      loadChannels();
       connect();
+    }
+
+    function clearChat() {
+      messagesEl.innerHTML = "";
+      store.length = 0;
+      seen.clear();
+      for (const k of Object.keys(unread)) delete unread[k];
+      channelsEl.style.display = "none";
+      farmEl.style.display = "none";
+      stopFarm();
     }
 
     function sessionExpired() {
@@ -490,7 +824,7 @@
       username = null;
       localStorage.removeItem("tc_token");
       localStorage.removeItem("tc_user");
-      messagesEl.innerHTML = "";
+      clearChat();
       showAuth("Сессия истекла — войдите снова.");
     }
 
@@ -534,7 +868,7 @@
       connected = false;
       updateSendState();
       if (ws) { try { ws.close(); } catch (_) {} }
-      messagesEl.innerHTML = "";
+      clearChat();
       try {
         await fetch("/api/logout", { method: "POST", headers: { Authorization: "Bearer " + old } });
       } catch (_) {}

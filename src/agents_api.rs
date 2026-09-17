@@ -10,7 +10,7 @@ use axum::Json;
 use serde::Deserialize;
 
 use crate::agents;
-use crate::state::{api_key_ok, json_error, now_ms, AppState};
+use crate::state::{api_key_ok, json_error, now_ms, user_or_key, AppState};
 
 #[derive(Debug, Deserialize)]
 pub struct AgentRegister {
@@ -92,12 +92,18 @@ pub async fn agent_list(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     if !api_key_ok(&state, &headers) {
         return json_error(StatusCode::UNAUTHORIZED, "нужен X-Api-Key");
     }
+    Json(agents_view(&state)).into_response()
+}
+
+/// Agents with an `online` flag, pruning those silent for 5 minutes.
+fn agents_view(state: &AppState) -> Vec<serde_json::Value> {
     let now = now_ms();
-    const PRUNE_MS: u64 = 300_000; // forget agents silent for 5 min
+    const PRUNE_MS: u64 = 300_000;
     let mut agents = state.agents.lock().unwrap();
     agents.retain(|_, a| now.saturating_sub(a.last_seen) <= PRUNE_MS);
-    let list: Vec<serde_json::Value> = agents
-        .values()
+    let mut list: Vec<&agents::Agent> = agents.values().collect();
+    list.sort_by(|a, b| a.name.cmp(&b.name));
+    list.into_iter()
         .map(|a| {
             let online = now.saturating_sub(a.last_seen) <= state.agent_ttl_ms;
             serde_json::json!({
@@ -111,8 +117,19 @@ pub async fn agent_list(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                 "meta": a.meta,
             })
         })
-        .collect();
-    Json(list).into_response()
+        .collect()
+}
+
+/// Everything the farm panel needs in one read: agents and the whole job board.
+/// Open to logged-in people (the web UI) as well as API-key holders.
+pub async fn board(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !user_or_key(&state, &headers) {
+        return json_error(StatusCode::UNAUTHORIZED, "нужен вход или X-Api-Key");
+    }
+    state.requeue_expired_jobs();
+    let agents = agents_view(&state);
+    let jobs = state.jobs.lock().unwrap().clone();
+    Json(serde_json::json!({ "now": now_ms(), "agents": agents, "jobs": jobs })).into_response()
 }
 
 #[derive(Debug, Deserialize)]

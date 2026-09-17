@@ -44,7 +44,33 @@ async fn main() {
     }
 
     // Reload whatever a previous run left behind.
-    let history: Vec<ChatMessage> = load_json(&data_dir.join("messages.json"));
+    let mut history: Vec<ChatMessage> = load_json(&data_dir.join("messages.json"));
+    // First start with channels: bot/agent reports (source "api") so far were all
+    // render farm chatter, so move them out of the default channel.
+    if !data_dir.join("channels.json").exists() {
+        let mut moved = 0;
+        for m in history.iter_mut().filter(|m| m.source == "api" && m.channel == state::DEFAULT_CHANNEL) {
+            m.channel = state::FARM_CHANNEL.to_string();
+            moved += 1;
+        }
+        if moved > 0 {
+            if let Ok(json) = serde_json::to_string(&history) {
+                state::persist(&data_dir.join("messages.json"), &json);
+            }
+            println!("Moved {moved} bot message(s) to #{}", state::FARM_CHANNEL);
+        }
+    }
+    // Default channels first, then any saved ones, then any only seen in history.
+    let mut channels: Vec<String> = vec![state::DEFAULT_CHANNEL.to_string(), state::FARM_CHANNEL.to_string()];
+    let saved: Vec<String> = load_json(&data_dir.join("channels.json"));
+    for name in saved.into_iter().chain(history.iter().map(|m| m.channel.clone())) {
+        if !channels.contains(&name) {
+            channels.push(name);
+        }
+    }
+    if let Ok(json) = serde_json::to_string(&channels) {
+        state::persist(&data_dir.join("channels.json"), &json);
+    }
     let api_keys: Vec<String> = load_json(&data_dir.join("keys.json"));
     let users: Vec<User> = load_json(&data_dir.join("users.json"));
     let sessions: HashMap<String, String> = load_json(&data_dir.join("sessions.json"));
@@ -85,6 +111,7 @@ async fn main() {
     let state = Arc::new(AppState {
         tx,
         history: Mutex::new(history),
+        channels: Mutex::new(channels),
         api_keys: Mutex::new(api_keys),
         users: Mutex::new(users),
         sessions: Mutex::new(sessions),
@@ -120,6 +147,8 @@ async fn main() {
         .route("/api/passkey/login/finish", post(passkey_routes::passkey_login_finish))
         .route("/api/messages", get(chat::get_messages).post(chat::post_message))
         .route("/api/keys", post(chat::create_key))
+        .route("/api/channels", get(chat::channels_list).post(chat::channels_create))
+        .route("/api/board", get(agents_api::board))
         // agent coordination
         .route("/api/agents", get(agents_api::agent_list))
         .route("/api/agents/register", post(agents_api::agent_register))

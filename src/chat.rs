@@ -1,23 +1,28 @@
-//! Chat: message history, bot posting over HTTP, API keys, and the live WebSocket.
+//! Chat: channels, message history, bot posting over HTTP, API keys, and the live WebSocket.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 
-use crate::state::{json_error, make_message, AppState};
+use crate::state::{
+    api_key_ok, channel_name, json_error, make_message, require_user, user_or_key, AppState, DEFAULT_CHANNEL,
+};
 
 /// What a bot sends over HTTP to post a message (author is free-form here).
 #[derive(Debug, Deserialize)]
 pub struct IncomingMessage {
     author: String,
     text: String,
+    /// Channel to post in (created on first use); default channel if absent.
+    #[serde(default)]
+    channel: Option<String>,
 }
 
 /// What a logged-in browser sends over the WebSocket. The author is NOT taken
@@ -25,6 +30,8 @@ pub struct IncomingMessage {
 #[derive(Debug, Deserialize)]
 pub struct WsMessage {
     text: String,
+    #[serde(default)]
+    channel: Option<String>,
 }
 
 /// Query string for the WebSocket upgrade: `/ws?token=…`.
@@ -33,14 +40,39 @@ pub struct WsQuery {
     token: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct MessagesQuery {
+    #[serde(default)]
+    channel: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NewChannel {
+    name: String,
+}
+
+/// Resolve an optional requested channel: None -> default, invalid -> error.
+pub fn pick_channel(requested: Option<&str>) -> Result<String, Response> {
+    match requested {
+        None => Ok(DEFAULT_CHANNEL.to_string()),
+        Some(raw) => channel_name(raw).ok_or_else(|| {
+            json_error(StatusCode::BAD_REQUEST, "имя канала: 1-32 буквы, цифры, '-' или '_'")
+        }),
+    }
+}
+
 pub async fn health() -> impl IntoResponse {
     Json(serde_json::json!({ "status": "ok", "service": "techlab-communicator" }))
 }
 
-/// Return recent message history as JSON (for bots / agents to catch up).
-pub async fn get_messages(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+/// Recent message history as JSON (for bots / agents to catch up), optionally one channel.
+pub async fn get_messages(State(state): State<Arc<AppState>>, Query(q): Query<MessagesQuery>) -> Response {
     let history = state.history.lock().unwrap().clone();
-    Json(history)
+    match q.channel.as_deref().map(channel_name) {
+        None => Json(history).into_response(),
+        Some(Some(channel)) => Json(history.into_iter().filter(|m| m.channel == channel).collect::<Vec<_>>()).into_response(),
+        Some(None) => json_error(StatusCode::BAD_REQUEST, "плохое имя канала"),
+    }
 }
 
 /// Post a message over HTTP. Requires a valid API key in `X-Api-Key`.
@@ -48,34 +80,48 @@ pub async fn get_messages(State(state): State<Arc<AppState>>) -> impl IntoRespon
 /// with a plain `curl`.
 pub async fn post_message(
     State(state): State<Arc<AppState>>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
     Json(body): Json<IncomingMessage>,
-) -> impl IntoResponse {
-    let key = headers
-        .get("x-api-key")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    let authorized = state.api_keys.lock().unwrap().iter().any(|k| k == key);
-    if !authorized {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "error": "invalid or missing X-Api-Key" })),
-        )
-            .into_response();
+) -> Response {
+    if !api_key_ok(&state, &headers) {
+        return json_error(StatusCode::UNAUTHORIZED, "invalid or missing X-Api-Key");
     }
-
     if body.text.trim().is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "text is empty" })),
-        )
-            .into_response();
+        return json_error(StatusCode::BAD_REQUEST, "text is empty");
     }
-
-    let msg = make_message(&body.author, &body.text, "api");
+    let channel = match pick_channel(body.channel.as_deref()) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let msg = make_message(&body.author, &body.text, "api", &channel);
     state.record(msg.clone());
     (StatusCode::CREATED, Json(msg)).into_response()
+}
+
+/// List channels (people and bots).
+pub async fn channels_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !user_or_key(&state, &headers) {
+        return json_error(StatusCode::UNAUTHORIZED, "нужен вход или X-Api-Key");
+    }
+    Json(state.channels.lock().unwrap().clone()).into_response()
+}
+
+/// A logged-in person creates a channel.
+pub async fn channels_create(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<NewChannel>,
+) -> Response {
+    if require_user(&state, &headers).is_none() {
+        return json_error(StatusCode::UNAUTHORIZED, "нужен вход в аккаунт");
+    }
+    let channel = match pick_channel(Some(&body.name)) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let created = state.ensure_channel(&channel);
+    let status = if created { StatusCode::CREATED } else { StatusCode::OK };
+    (status, Json(serde_json::json!({ "name": channel, "created": created }))).into_response()
 }
 
 /// Issue a fresh API key. Only requests from the server machine itself are
@@ -118,7 +164,8 @@ pub async fn ws_handler(
 pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, username: String) {
     let (mut sender, mut receiver) = socket.split();
 
-    // 1. Replay recent history to the newcomer.
+    // 1. Replay recent history of every channel to the newcomer; the client
+    //    sorts messages into channels itself.
     let history = state.history.lock().unwrap().clone();
     for msg in history {
         if let Ok(text) = serde_json::to_string(&msg) {
@@ -154,7 +201,10 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, username: St
                     if incoming.text.trim().is_empty() {
                         continue;
                     }
-                    let msg = make_message(&recv_author, &incoming.text, "web");
+                    let Ok(channel) = pick_channel(incoming.channel.as_deref()) else {
+                        continue;
+                    };
+                    let msg = make_message(&recv_author, &incoming.text, "web", &channel);
                     recv_state.record(msg);
                 }
             }

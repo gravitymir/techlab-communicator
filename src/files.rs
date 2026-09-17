@@ -145,6 +145,9 @@ pub struct ChatUploadQuery {
     /// Optional caption shown with the file.
     #[serde(default)]
     text: Option<String>,
+    /// Channel to share into; default channel if absent.
+    #[serde(default)]
+    channel: Option<String>,
 }
 
 /// A logged-in person shares a file: it is stored and posted to the chat as a
@@ -158,11 +161,15 @@ pub async fn chat_upload(
     let Some(username) = bearer_token(&headers).and_then(|t| state.username_for_token(&t)) else {
         return json_error(StatusCode::UNAUTHORIZED, "нужен вход в аккаунт");
     };
+    let channel = match crate::chat::pick_channel(q.channel.as_deref()) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
     let meta = match store_body(&state, q.name.as_deref().unwrap_or("file"), body).await {
         Ok(meta) => meta,
         Err(resp) => return resp,
     };
-    let mut msg = make_message(&username, q.text.as_deref().unwrap_or(""), "web");
+    let mut msg = make_message(&username, q.text.as_deref().unwrap_or(""), "web", &channel);
     msg.file = Some(Attachment {
         mime: mime_for(&meta.name).to_string(),
         id: meta.id,

@@ -25,6 +25,28 @@ pub struct ChatMessage {
     /// A file shared with the message (photo, video, document), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<Attachment>,
+    /// Channel the message belongs to; messages from before channels existed
+    /// land in the default one.
+    #[serde(default = "default_channel")]
+    pub channel: String,
+}
+
+/// Where messages go when no channel is given (and all pre-channel history).
+pub const DEFAULT_CHANNEL: &str = "общий";
+/// Render farm reports.
+pub const FARM_CHANNEL: &str = "ферма";
+
+fn default_channel() -> String {
+    DEFAULT_CHANNEL.to_string()
+}
+
+/// Normalise a user-supplied channel name: optional leading '#', lowercase,
+/// 1-32 letters/digits/'-'/'_'. None if it doesn't fit.
+pub fn channel_name(raw: &str) -> Option<String> {
+    let name = raw.trim().trim_start_matches('#').to_lowercase();
+    let len = name.chars().count();
+    let valid = (1..=32).contains(&len) && name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_');
+    valid.then_some(name)
 }
 
 /// A file attached to a chat message; the bytes live in the file store.
@@ -48,13 +70,16 @@ pub struct User {
     pub passkeys: Vec<passkey::StoredPasskey>,
 }
 
+/// Messages kept per channel.
 const HISTORY_LIMIT: usize = 200;
 
 pub struct AppState {
     /// Fan-out bus: every connected client subscribes to this.
     pub tx: broadcast::Sender<ChatMessage>,
-    /// Recent messages, newest last. Sent to clients on connect.
+    /// Recent messages of all channels, newest last. Sent to clients on connect.
     pub history: Mutex<Vec<ChatMessage>>,
+    /// Known channel names, in creation order.
+    pub channels: Mutex<Vec<String>>,
     /// API keys allowed to post over HTTP (for bots / agents).
     pub api_keys: Mutex<Vec<String>>,
     /// Registered accounts.
@@ -91,6 +116,23 @@ impl AppState {
 
     pub fn keys_path(&self) -> PathBuf {
         self.data_dir.join("keys.json")
+    }
+
+    pub fn channels_path(&self) -> PathBuf {
+        self.data_dir.join("channels.json")
+    }
+
+    /// Register a channel if it's new. Returns true when it was created.
+    pub fn ensure_channel(&self, name: &str) -> bool {
+        let mut channels = self.channels.lock().unwrap();
+        if channels.iter().any(|c| c == name) {
+            return false;
+        }
+        channels.push(name.to_string());
+        if let Ok(json) = serde_json::to_string(&*channels) {
+            persist(&self.channels_path(), &json);
+        }
+        true
     }
 
     pub fn users_path(&self) -> PathBuf {
@@ -252,12 +294,10 @@ impl AppState {
     }
 
     pub fn record(&self, msg: ChatMessage) {
+        self.ensure_channel(&msg.channel);
         let mut history = self.history.lock().unwrap();
         history.push(msg.clone());
-        if history.len() > HISTORY_LIMIT {
-            let overflow = history.len() - HISTORY_LIMIT;
-            history.drain(0..overflow);
-        }
+        trim_channel(&mut history, &msg.channel, HISTORY_LIMIT);
         if let Ok(json) = serde_json::to_string(&*history) {
             persist(&self.messages_path(), &json);
         }
@@ -312,7 +352,24 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-pub fn make_message(author: &str, text: &str, source: &str) -> ChatMessage {
+/// Drop the oldest messages of `channel` beyond `limit`, leaving other channels alone.
+fn trim_channel(history: &mut Vec<ChatMessage>, channel: &str, limit: usize) {
+    let count = history.iter().filter(|m| m.channel == channel).count();
+    if count <= limit {
+        return;
+    }
+    let mut excess = count - limit;
+    history.retain(|m| {
+        if excess > 0 && m.channel == channel {
+            excess -= 1;
+            false
+        } else {
+            true
+        }
+    });
+}
+
+pub fn make_message(author: &str, text: &str, source: &str, channel: &str) -> ChatMessage {
     let author = author.trim();
     ChatMessage {
         id: uuid::Uuid::new_v4().to_string(),
@@ -325,6 +382,7 @@ pub fn make_message(author: &str, text: &str, source: &str) -> ChatMessage {
         ts: now_ms(),
         source: source.to_string(),
         file: None,
+        channel: channel.to_string(),
     }
 }
 
@@ -353,4 +411,35 @@ pub fn api_key_ok(state: &AppState, headers: &HeaderMap) -> bool {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     !key.is_empty() && state.api_keys.lock().unwrap().iter().any(|k| k == key)
+}
+
+/// Read-only views are open to both logged-in people and API-key holders.
+pub fn user_or_key(state: &AppState, headers: &HeaderMap) -> bool {
+    require_user(state, headers).is_some() || api_key_ok(state, headers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_names_are_normalised() {
+        assert_eq!(channel_name("#Ферма").as_deref(), Some("ферма"));
+        assert_eq!(channel_name(" render-4k ").as_deref(), Some("render-4k"));
+        assert_eq!(channel_name(""), None);
+        assert_eq!(channel_name("два слова"), None);
+        assert_eq!(channel_name(&"x".repeat(33)), None);
+    }
+
+    #[test]
+    fn trimming_one_channel_keeps_the_others() {
+        let mut history: Vec<ChatMessage> = ["a", "b", "a", "a", "b"]
+            .iter()
+            .enumerate()
+            .map(|(i, ch)| make_message("u", &i.to_string(), "web", ch))
+            .collect();
+        trim_channel(&mut history, "a", 2);
+        let left: Vec<(&str, &str)> = history.iter().map(|m| (m.channel.as_str(), m.text.as_str())).collect();
+        assert_eq!(left, vec![("b", "1"), ("a", "2"), ("a", "3"), ("b", "4")]);
+    }
 }
