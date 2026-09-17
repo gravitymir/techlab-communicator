@@ -636,6 +636,7 @@
         if (!clips.has(c.clip)) clips.set(c.clip, { name: c.clip, total: c.total, jobs: [], created: job.created_ms, updated: 0 });
         const clip = clips.get(c.clip);
         clip.jobs.push(job);
+        clip.total = Math.max(clip.total, c.total); // an extension raises the clip's length
         clip.created = Math.min(clip.created, job.created_ms);
         clip.updated = Math.max(clip.updated, job.updated_ms);
       }
