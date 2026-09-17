@@ -22,6 +22,19 @@ pub struct ChatMessage {
     pub ts: u64,
     /// Where the message came in from: "web" or "api".
     pub source: String,
+    /// A file shared with the message (photo, video, document), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<Attachment>,
+}
+
+/// A file attached to a chat message; the bytes live in the file store.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Attachment {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    /// MIME type guessed from the file name, so clients know how to show it.
+    pub mime: String,
 }
 
 /// A registered account. The password is only ever stored as a bcrypt hash.
@@ -311,6 +324,7 @@ pub fn make_message(author: &str, text: &str, source: &str) -> ChatMessage {
         text: text.trim().to_string(),
         ts: now_ms(),
         source: source.to_string(),
+        file: None,
     }
 }
 

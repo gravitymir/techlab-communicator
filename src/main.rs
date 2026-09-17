@@ -133,6 +133,12 @@ async fn main() {
             "/api/files",
             post(files::file_upload).layer(DefaultBodyLimit::disable()),
         )
+        // sharing files in the chat (logged-in people, e.g. phone <-> computer)
+        .route(
+            "/api/chat/upload",
+            post(files::chat_upload).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/api/chat/files/:id", get(files::chat_file))
         .route("/api/files/:id", get(files::file_download))
         .route("/api/files/:id/meta", get(files::file_meta))
         .fallback_service(ServeDir::new("public"))

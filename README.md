@@ -26,6 +26,36 @@ DATA_DIR=/var/lib/techlab cargo run
 
 Открыть `http://localhost:4000/` в браузере. Веб-UI сам подключается к `/ws`.
 
+### Автозапуск (Windows)
+
+```powershell
+cargo build --release
+.\install-autostart.ps1            # задача планировщика «Techlab Communicator»: старт при входе, без окна
+.\install-autostart.ps1 -Remove    # убрать
+```
+
+Задача запускает `run-server.cmd`, который держит сервер живым (перезапуск через 5 с
+после любого выхода) и пишет вывод в `data\server.log`. Права администратора не нужны.
+Пересборка при работающем автозапуске (exe занят):
+
+```powershell
+Stop-ScheduledTask "Techlab Communicator"; Get-Process techlab-communicator -ErrorAction SilentlyContinue | Stop-Process
+cargo build --release
+Start-ScheduledTask "Techlab Communicator"
+```
+
+## Обмен файлами (телефон ⇄ компьютер, только локальная сеть)
+
+В чате кнопка 📎: фото, видео, документы любого размера. На компьютере можно вставить
+Ctrl+V (скриншот) или перетащить файл в окно. Картинки, видео и аудио показываются прямо
+в ленте, у любого файла есть «⬇ Скачать» (русские имена сохраняются). Файлы лежат только
+на машине сервера в `data/files/`, в интернет ничего не уходит.
+
+| Метод | Путь | Описание |
+|-------|------|----------|
+| POST | `/api/chat/upload?name=…&text=…` | Тело — байты файла, `Authorization: Bearer <token>`. Сохраняет файл и публикует сообщение с `file`. |
+| GET  | `/api/chat/files/:id?token=…[&download=1]` | Открыть (inline) или скачать файл; токен в query, чтобы работали `<img src>` и ссылки. |
+
 ## HTTP API
 
 | Метод | Путь             | Описание                                              |

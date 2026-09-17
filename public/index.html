@@ -57,6 +57,37 @@
     .msg.me .meta { color: #dbe6ff; }
     .msg .tag { font-size: 12px; padding: 0 6px; border-radius: 6px; background: #d5dbe6; color: #475569; }
     .msg .body { white-space: pre-wrap; word-break: break-word; }
+
+    /* --- shared files --- */
+    .att { display: flex; flex-direction: column; gap: 6px; margin-top: 2px; }
+    .att img, .att video { display: block; max-width: 100%; max-height: 360px; border-radius: 8px; background: #0001; }
+    .att audio { max-width: 100%; }
+    .att-row { display: flex; align-items: center; gap: 10px; font-size: 15px; flex-wrap: wrap; }
+    .att-name { font-weight: 600; word-break: break-all; }
+    .att-size { color: var(--muted); font-size: 13px; }
+    .msg.me .att-size { color: #dbe6ff; }
+    .att-dl { color: var(--accent); font-size: 14px; text-decoration: none; margin-left: auto; }
+    .msg.me .att-dl { color: #fff; text-decoration: underline; }
+    .uploads { width: 100%; max-width: 900px; margin: 0 auto; padding: 0 12px; display: flex; flex-direction: column; gap: 4px; }
+    .upload { font-size: 14px; color: var(--muted); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; }
+    .upload .bar { height: 4px; background: var(--panel-2); border-radius: 2px; margin-top: 4px; overflow: hidden; }
+    .upload .bar > div { height: 100%; width: 0; background: var(--accent); transition: width .2s; }
+    .upload.err { color: #d13b3b; }
+    #attach { padding: 10px 12px; background: var(--panel-2); color: var(--text); border: 1px solid var(--line); font-size: 20px; line-height: 1; }
+    body.dragging #messages { outline: 3px dashed var(--accent); outline-offset: -10px; }
+    #text { min-width: 0; }
+    .send-icon { display: none; }
+    @media (max-width: 600px) {
+      body { font-size: 16px; }
+      header { padding: 10px 12px; gap: 8px; flex-wrap: wrap; }
+      header h1 { font-size: 17px; }
+      #messages { padding: 10px; }
+      .msg { max-width: 90%; }
+      footer { padding: 8px; gap: 6px; }
+      #send { padding: 10px 14px; }
+      .send-label { display: none; }
+      .send-icon { display: inline; }
+    }
     footer {
       padding: 12px;
       background: var(--panel);
@@ -151,10 +182,13 @@
   </header>
 
   <div id="messages"></div>
+  <div class="uploads" id="uploads"></div>
 
   <footer>
+    <button id="attach" title="Прикрепить фото или файл (можно вставить Ctrl+V или перетащить)">📎</button>
+    <input id="fileInput" type="file" multiple hidden />
     <input id="text" placeholder="Сообщение…" autocomplete="off" />
-    <button id="send" disabled>Отправить</button>
+    <button id="send" disabled title="Отправить"><span class="send-label">Отправить</span><span class="send-icon">➤</span></button>
   </footer>
 
   <!-- login / register screen -->
@@ -241,14 +275,148 @@
       const time = document.createElement("span");
       time.textContent = fmtTime(m.ts);
       meta.appendChild(time);
-      const body = document.createElement("div");
-      body.className = "body";
-      body.textContent = m.text;
       el.appendChild(meta);
-      el.appendChild(body);
+      if (m.file) el.appendChild(renderAttachment(m.file));
+      if (m.text) {
+        const body = document.createElement("div");
+        body.className = "body";
+        body.textContent = m.text;
+        el.appendChild(body);
+      }
       messagesEl.appendChild(el);
       messagesEl.scrollTop = messagesEl.scrollHeight;
     }
+
+    // ---------- shared files ----------
+    function fileUrl(f, download) {
+      return `/api/chat/files/${f.id}?token=${encodeURIComponent(token)}` + (download ? "&download=1" : "");
+    }
+
+    function fmtSize(n) {
+      if (n < 1024) return n + " Б";
+      if (n < 1024 * 1024) return (n / 1024).toFixed(0) + " КБ";
+      if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + " МБ";
+      return (n / 1024 / 1024 / 1024).toFixed(2) + " ГБ";
+    }
+
+    function renderAttachment(f) {
+      const wrap = document.createElement("div");
+      wrap.className = "att";
+      const keepAtBottom = () => {
+        if (messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 400) {
+          messagesEl.scrollTop = messagesEl.scrollHeight;
+        }
+      };
+      // HEIC previews only work in Safari; elsewhere it stays a download.
+      if (f.mime.startsWith("image/") && !f.mime.includes("heic") && !f.mime.includes("heif")) {
+        const link = document.createElement("a");
+        link.href = fileUrl(f);
+        link.target = "_blank";
+        const img = document.createElement("img");
+        img.alt = f.name;
+        img.src = fileUrl(f);
+        img.addEventListener("load", keepAtBottom);
+        link.appendChild(img);
+        wrap.appendChild(link);
+      } else if (f.mime.startsWith("video/")) {
+        const video = document.createElement("video");
+        video.controls = true;
+        video.preload = "metadata";
+        video.src = fileUrl(f);
+        video.addEventListener("loadedmetadata", keepAtBottom);
+        wrap.appendChild(video);
+      } else if (f.mime.startsWith("audio/")) {
+        const audio = document.createElement("audio");
+        audio.controls = true;
+        audio.src = fileUrl(f);
+        wrap.appendChild(audio);
+      }
+      const row = document.createElement("div");
+      row.className = "att-row";
+      const name = document.createElement("span");
+      name.className = "att-name";
+      name.textContent = "📄 " + f.name;
+      const size = document.createElement("span");
+      size.className = "att-size";
+      size.textContent = fmtSize(f.size);
+      const dl = document.createElement("a");
+      dl.className = "att-dl";
+      dl.href = fileUrl(f, true);
+      dl.textContent = "⬇ Скачать";
+      row.append(name, size, dl);
+      wrap.appendChild(row);
+      return wrap;
+    }
+
+    function uploadFile(file, name) {
+      if (!token) return;
+      const row = document.createElement("div");
+      row.className = "upload";
+      const label = document.createElement("div");
+      label.textContent = `⏫ ${name} · ${fmtSize(file.size)}`;
+      const bar = document.createElement("div");
+      bar.className = "bar";
+      const fill = document.createElement("div");
+      bar.appendChild(fill);
+      row.append(label, bar);
+      uploadsEl.appendChild(row);
+
+      const fail = (why) => {
+        row.classList.add("err");
+        label.textContent = `⚠️ ${name}: ${why}`;
+        setTimeout(() => row.remove(), 6000);
+      };
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", `/api/chat/upload?name=${encodeURIComponent(name)}`);
+      xhr.setRequestHeader("Authorization", "Bearer " + token);
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable) fill.style.width = Math.round((e.loaded / e.total) * 100) + "%";
+      };
+      xhr.onload = () => {
+        if (xhr.status === 201) row.remove();
+        else if (xhr.status === 401) sessionExpired();
+        else fail("не загрузилось (" + xhr.status + ")");
+      };
+      xhr.onerror = () => fail("нет связи с сервером");
+      xhr.send(file);
+    }
+
+    function uploadFiles(files) {
+      for (const file of files) {
+        // Pasted screenshots all arrive as "image.png"; give them a unique name.
+        const pasted = !file.name || file.name === "image.png";
+        const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+        uploadFile(file, pasted ? `снимок-${stamp}.png` : file.name);
+      }
+    }
+
+    const uploadsEl = document.getElementById("uploads");
+    const attachBtn = document.getElementById("attach");
+    const fileInput = document.getElementById("fileInput");
+    attachBtn.addEventListener("click", () => fileInput.click());
+    fileInput.addEventListener("change", () => { uploadFiles(fileInput.files); fileInput.value = ""; });
+
+    document.addEventListener("paste", (e) => {
+      if (!token) return;
+      const files = [...(e.clipboardData?.files || [])];
+      if (files.length) { e.preventDefault(); uploadFiles(files); }
+    });
+
+    let dragDepth = 0;
+    document.addEventListener("dragenter", (e) => {
+      if (token && e.dataTransfer?.types?.includes("Files")) { dragDepth++; document.body.classList.add("dragging"); }
+    });
+    document.addEventListener("dragleave", () => {
+      if (dragDepth > 0 && --dragDepth === 0) document.body.classList.remove("dragging");
+    });
+    document.addEventListener("dragover", (e) => { if (e.dataTransfer?.types?.includes("Files")) e.preventDefault(); });
+    document.addEventListener("drop", (e) => {
+      if (!e.dataTransfer?.files?.length) return;
+      e.preventDefault();
+      dragDepth = 0;
+      document.body.classList.remove("dragging");
+      if (token) uploadFiles(e.dataTransfer.files);
+    });
 
     // ---------- WebSocket ----------
     function connect() {
