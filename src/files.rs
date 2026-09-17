@@ -14,7 +14,9 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::io::ReaderStream;
 
 use crate::agents;
-use crate::state::{api_key_ok, bearer_token, json_error, make_message, now_ms, AppState, Attachment};
+use crate::state::{
+    api_key_ok, bearer_token, free_file_name, json_error, make_message, now_ms, AppState, Attachment,
+};
 
 #[derive(Debug, Deserialize)]
 pub struct FileQuery {
@@ -169,6 +171,7 @@ pub async fn chat_upload(
         Ok(meta) => meta,
         Err(resp) => return resp,
     };
+    copy_to_inbox(&state, &meta).await;
     let mut msg = make_message(&username, q.text.as_deref().unwrap_or(""), "web", &channel);
     msg.file = Some(Attachment {
         mime: mime_for(&meta.name).to_string(),
@@ -178,6 +181,18 @@ pub async fn chat_upload(
     });
     state.record(msg.clone());
     (StatusCode::CREATED, Json(msg)).into_response()
+}
+
+/// Put a copy of a shared file into the inbox folder under its own name.
+/// Best effort: the chat message goes out even if the copy fails.
+async fn copy_to_inbox(state: &AppState, meta: &agents::FileMeta) {
+    let Some(dir) = &state.inbox_dir else { return };
+    let name = free_file_name(&meta.name, |candidate| dir.join(candidate).exists());
+    let target = dir.join(&name);
+    match tokio::fs::copy(state.files_dir().join(&meta.id), &target).await {
+        Ok(_) => println!("inbox: {}", target.display()),
+        Err(e) => eprintln!("warn: could not copy {} to {}: {e}", meta.name, target.display()),
+    }
 }
 
 #[derive(Debug, Deserialize)]

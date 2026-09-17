@@ -103,11 +103,29 @@ async fn main() {
         * 1000;
     let open_keys = std::env::var("OPEN_KEYS").map(|v| v == "1").unwrap_or(false);
 
+    // Copies of files people share land here: INBOX_DIR, else the user's Downloads.
+    // INBOX_DIR set to an empty value turns the copies off.
+    let inbox_dir = match std::env::var("INBOX_DIR") {
+        Ok(dir) if dir.trim().is_empty() => None,
+        Ok(dir) => Some(PathBuf::from(dir)),
+        Err(_) => std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .ok()
+            .map(|home| PathBuf::from(home).join("Downloads")),
+    }
+    .filter(|dir| dir.is_dir());
+    match &inbox_dir {
+        Some(dir) => println!("Shared files are also copied to {}", dir.display()),
+        None => println!("Shared files are not copied anywhere (no inbox folder)"),
+    }
+    let paused_agents: Vec<String> = load_json(&data_dir.join("paused.json"));
+
     // WebAuthn relying-party id — the effective domain the browser is on.
     // Defaults to "localhost" (dev); set RP_ID when serving from a real domain.
     let rp_id = std::env::var("RP_ID").unwrap_or_else(|_| "localhost".to_string());
 
     let (tx, _rx) = broadcast::channel::<ChatMessage>(256);
+    let (presence_tx, _presence_rx) = broadcast::channel::<String>(64);
     let state = Arc::new(AppState {
         tx,
         history: Mutex::new(history),
@@ -125,6 +143,10 @@ async fn main() {
         open_keys,
         files: Mutex::new(files),
         data_dir,
+        inbox_dir,
+        presence_tx,
+        online: Mutex::new(HashMap::new()),
+        paused_agents: Mutex::new(paused_agents),
     });
 
     let cors = CorsLayer::new()
@@ -149,6 +171,7 @@ async fn main() {
         .route("/api/keys", post(chat::create_key))
         .route("/api/channels", get(chat::channels_list).post(chat::channels_create))
         .route("/api/board", get(agents_api::board))
+        .route("/api/agents/pause", post(agents_api::agent_pause))
         // agent coordination
         .route("/api/agents", get(agents_api::agent_list))
         .route("/api/agents/register", post(agents_api::agent_register))

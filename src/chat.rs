@@ -10,9 +10,11 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
+use tokio::sync::broadcast;
 
 use crate::state::{
-    api_key_ok, channel_name, json_error, make_message, require_user, user_or_key, AppState, DEFAULT_CHANNEL,
+    api_key_ok, channel_name, device_label, json_error, make_message, require_user, user_or_key, AppState,
+    DEFAULT_CHANNEL,
 };
 
 /// What a bot sends over HTTP to post a message (author is free-form here).
@@ -148,6 +150,7 @@ pub async fn create_key(
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Query(q): Query<WsQuery>,
 ) -> Response {
     // The socket is only allowed for a valid session token.
@@ -155,14 +158,19 @@ pub async fn ws_handler(
         .token
         .as_deref()
         .and_then(|t| state.username_for_token(t));
+    let user_agent = headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let device = device_label(user_agent).to_string();
     match username {
-        Some(name) => ws.on_upgrade(move |socket| handle_socket(socket, state, name)),
+        Some(name) => ws.on_upgrade(move |socket| handle_socket(socket, state, name, device)),
         None => json_error(StatusCode::UNAUTHORIZED, "нужен вход в аккаунт"),
     }
 }
 
-pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, username: String) {
+pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, username: String, device: String) {
     let (mut sender, mut receiver) = socket.split();
+    // Subscribe before announcing ourselves so our own join reaches us too.
+    let mut presence_rx = state.presence_tx.subscribe();
+    state.join(&username, &device);
 
     // 1. Replay recent history of every channel to the newcomer; the client
     //    sorts messages into channels itself.
@@ -175,17 +183,27 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, username: St
         }
     }
 
-    // 2. Subscribe to the broadcast bus and forward everything to this client.
+    // 2. Forward new messages and presence changes to this client.
     let mut rx = state.tx.subscribe();
     let mut send_task = tokio::spawn(async move {
-        while let Ok(msg) = rx.recv().await {
-            match serde_json::to_string(&msg) {
-                Ok(text) => {
-                    if sender.send(Message::Text(text)).await.is_err() {
-                        break;
-                    }
-                }
-                Err(_) => continue,
+        loop {
+            let text = tokio::select! {
+                msg = rx.recv() => match msg {
+                    Ok(msg) => match serde_json::to_string(&msg) {
+                        Ok(text) => text,
+                        Err(_) => continue,
+                    },
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                },
+                presence = presence_rx.recv() => match presence {
+                    Ok(json) => json,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                },
+            };
+            if sender.send(Message::Text(text)).await.is_err() {
+                break;
             }
         }
     });
@@ -216,4 +234,5 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, username: St
         _ = (&mut send_task) => recv_task.abort(),
         _ = (&mut recv_task) => send_task.abort(),
     }
+    state.leave(&username, &device);
 }

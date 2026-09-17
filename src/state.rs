@@ -107,6 +107,16 @@ pub struct AppState {
     pub files: Mutex<Vec<agents::FileMeta>>,
     /// Where everything is persisted as JSON.
     pub data_dir: PathBuf,
+    /// Folder on the server machine that gets a copy of every file people share
+    /// (their Downloads by default), so a phone screenshot just appears there.
+    pub inbox_dir: Option<PathBuf>,
+    /// Presence updates (JSON) for every connected browser.
+    pub presence_tx: broadcast::Sender<String>,
+    /// People connected right now: username -> one device label per open connection.
+    pub online: Mutex<HashMap<String, Vec<String>>>,
+    /// Agent names paused from the farm panel: online, but taking no jobs. Kept
+    /// by name so a pause survives the agent re-registering or a server restart.
+    pub paused_agents: Mutex<Vec<String>>,
 }
 
 impl AppState {
@@ -120,6 +130,61 @@ impl AppState {
 
     pub fn channels_path(&self) -> PathBuf {
         self.data_dir.join("channels.json")
+    }
+
+    // ---------- presence ----------
+
+    /// Who is online, as sent to browsers: `{type: "presence", people: [{name, devices}]}`.
+    pub fn presence_json(&self) -> String {
+        let online = self.online.lock().unwrap();
+        let mut people: Vec<serde_json::Value> = online
+            .iter()
+            .map(|(name, devices)| {
+                let mut devices = devices.clone();
+                devices.sort();
+                devices.dedup();
+                serde_json::json!({ "name": name, "devices": devices })
+            })
+            .collect();
+        people.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        serde_json::json!({ "type": "presence", "people": people }).to_string()
+    }
+
+    pub fn join(&self, username: &str, device: &str) {
+        self.online.lock().unwrap().entry(username.to_string()).or_default().push(device.to_string());
+        let _ = self.presence_tx.send(self.presence_json());
+    }
+
+    pub fn leave(&self, username: &str, device: &str) {
+        {
+            let mut online = self.online.lock().unwrap();
+            if let Some(devices) = online.get_mut(username) {
+                if let Some(i) = devices.iter().position(|d| d == device) {
+                    devices.remove(i);
+                }
+                if devices.is_empty() {
+                    online.remove(username);
+                }
+            }
+        }
+        let _ = self.presence_tx.send(self.presence_json());
+    }
+
+    // ---------- paused agents ----------
+
+    pub fn is_paused(&self, agent_name: &str) -> bool {
+        self.paused_agents.lock().unwrap().iter().any(|n| n == agent_name)
+    }
+
+    pub fn set_paused(&self, agent_name: &str, paused: bool) {
+        let mut names = self.paused_agents.lock().unwrap();
+        names.retain(|n| n != agent_name);
+        if paused {
+            names.push(agent_name.to_string());
+        }
+        if let Ok(json) = serde_json::to_string(&*names) {
+            persist(&self.data_dir.join("paused.json"), &json);
+        }
     }
 
     /// Register a channel if it's new. Returns true when it was created.
@@ -352,6 +417,31 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// A file name that doesn't clash in a folder: "shot.png", then "shot (2).png", ...
+pub fn free_file_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(name) {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+        _ => (name, String::new()),
+    };
+    (2..)
+        .map(|n| format!("{stem} ({n}){ext}"))
+        .find(|candidate| !taken(candidate))
+        .unwrap()
+}
+
+/// "телефон" or "компьютер" from a browser's User-Agent.
+pub fn device_label(user_agent: &str) -> &'static str {
+    let ua = user_agent.to_ascii_lowercase();
+    if ["android", "iphone", "ipad", "mobile"].iter().any(|k| ua.contains(k)) {
+        "телефон"
+    } else {
+        "компьютер"
+    }
+}
+
 /// Drop the oldest messages of `channel` beyond `limit`, leaving other channels alone.
 fn trim_channel(history: &mut Vec<ChatMessage>, channel: &str, limit: usize) {
     let count = history.iter().filter(|m| m.channel == channel).count();
@@ -429,6 +519,22 @@ mod tests {
         assert_eq!(channel_name(""), None);
         assert_eq!(channel_name("два слова"), None);
         assert_eq!(channel_name(&"x".repeat(33)), None);
+    }
+
+    #[test]
+    fn free_file_name_numbers_clashes() {
+        let taken = ["shot.png", "shot (2).png", "notes"];
+        let is_taken = |n: &str| taken.contains(&n);
+        assert_eq!(free_file_name("new.png", is_taken), "new.png");
+        assert_eq!(free_file_name("shot.png", is_taken), "shot (3).png");
+        assert_eq!(free_file_name("notes", is_taken), "notes (2)");
+    }
+
+    #[test]
+    fn devices_from_user_agent() {
+        assert_eq!(device_label("Mozilla/5.0 (Linux; Android 14; SM-S918B) Mobile Safari/537.36"), "телефон");
+        assert_eq!(device_label("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X)"), "телефон");
+        assert_eq!(device_label("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0"), "компьютер");
     }
 
     #[test]

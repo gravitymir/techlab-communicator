@@ -116,6 +116,18 @@
     .chip { font-size: 13px; padding: 2px 8px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--line); }
     .chip.claimed { background: #e8efff; border-color: #bcd0ff; }
     .chip.failed { background: #fdecec; border-color: #f5c2c2; color: #b42318; }
+    .chip.paused { background: #fff4e0; border-color: #f3d19c; color: #9a5b00; }
+    .meter { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
+    .meter .label { width: 64px; flex: none; }
+    .meter .track { flex: 1; height: 6px; background: var(--panel-2); border-radius: 3px; overflow: hidden; }
+    .meter .track > div { height: 100%; background: #7c8cff; }
+    .meter .track > div.hot { background: #e5484d; }
+    .meter .value { width: 92px; flex: none; text-align: right; color: var(--text); }
+    .card .actions { margin-top: 6px; }
+    .card .actions button { padding: 6px 12px; font-size: 14px; }
+    .card .actions button.resume { background: #1e9e57; }
+    .people { font-weight: 600; color: var(--text); }
+    .person { display: flex; gap: 8px; align-items: center; }
     .send-icon { display: none; }
     @media (max-width: 600px) {
       body { font-size: 16px; }
@@ -214,6 +226,7 @@
   <header>
     <h1>Techlab Communicator</h1>
     <div class="me-box" id="meBox" style="display:none">
+      <button class="link people" id="peopleBtn" title="Кто в сети"></button>
       <span class="who" id="userLabel"></span>
       <button class="link" id="settingsBtn">⚙ Настройки</button>
       <button class="link" id="logout">Выйти</button>
@@ -446,6 +459,21 @@
       return el;
     }
 
+    // ---------- people online ----------
+    const peopleBtn = document.getElementById("peopleBtn");
+    let people = [];
+
+    function renderPresence(list) {
+      people = list || [];
+      peopleBtn.textContent = "👥 " + people.length;
+      peopleBtn.title = people.map((p) => `${p.name} (${p.devices.join(", ")})`).join("\n") || "никого";
+      if (view === "farm") refreshFarm();
+    }
+
+    peopleBtn.addEventListener("click", () => {
+      alert("В сети:\n" + (people.map((p) => `• ${p.name} — ${p.devices.join(", ")}`).join("\n") || "никого"));
+    });
+
     // ---------- farm panel ----------
     let farmTimer = null;
 
@@ -491,7 +519,45 @@
         farmEl.replaceChildren(el("div", "empty", "Нет связи с сервером."));
         return;
       }
-      farmEl.replaceChildren(...renderAgents(data), ...renderClips(data));
+      farmEl.replaceChildren(...renderAgents(data), ...renderPeople(data), ...renderClips(data));
+    }
+
+    function renderPeople(data) {
+      const out = [el("h2", "", "Люди в сети")];
+      const list = data.people || [];
+      if (!list.length) {
+        out.push(el("div", "empty", "Сейчас никого."));
+        return out;
+      }
+      const cards = el("div", "cards");
+      for (const p of list) {
+        const card = el("div", "card");
+        const title = el("div", "title person");
+        title.append(el("span", "dot on"), el("span", "", p.name));
+        card.append(title, line("устройства", p.devices.join(", ")));
+        cards.appendChild(card);
+      }
+      out.push(cards);
+      return out;
+    }
+
+    function meter(label, fraction, value) {
+      const row = el("div", "meter");
+      const track = el("div", "track");
+      const fill = el("div", fraction > 0.9 ? "hot" : "");
+      fill.style.width = Math.round(Math.min(1, Math.max(0, fraction)) * 100) + "%";
+      track.appendChild(fill);
+      row.append(el("span", "label", label), track, el("span", "value", value));
+      return row;
+    }
+
+    async function setPaused(name, paused) {
+      await fetch("/api/agents/pause", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeader() },
+        body: JSON.stringify({ name, paused }),
+      }).catch(() => null);
+      refreshFarm();
     }
 
     function chunkOf(job) {
@@ -523,6 +589,7 @@
         const dot = el("span", "dot" + (a.online ? " on" : ""));
         title.append(dot, el("span", "", a.name));
         card.appendChild(title);
+        if (a.paused) title.appendChild(el("span", "chip paused", "пауза"));
         const job = data.jobs.find((j) => j.status === "claimed" && j.claimed_by === a.id);
         if (!a.online) {
           card.appendChild(line("не на связи", fmtDuration((data.now - a.last_seen) / 1000) + " назад"));
@@ -531,9 +598,29 @@
           card.appendChild(line("считает", c ? `${c.clip}, кадры ${c.first}–${c.last}` : job.title));
           card.appendChild(line("уже", fmtDuration((data.now - job.updated_ms) / 1000)));
         } else {
-          card.appendChild(line("состояние", "свободна"));
+          card.appendChild(line("состояние", a.paused ? "на паузе, задач не берёт" : "свободна, ждёт задач"));
         }
         if (speeds[a.name]) card.appendChild(line("скорость", speeds[a.name] + " с/кадр"));
+
+        // Vitals the agent reports with each heartbeat.
+        const m = a.meta || {};
+        if (a.online && typeof m.cpu === "number") {
+          card.appendChild(meter("процессор", m.cpu / 100, Math.round(m.cpu) + "%"));
+          if (m.ram_total_gb) card.appendChild(meter("память", m.ram_used_gb / m.ram_total_gb, `${m.ram_used_gb} / ${m.ram_total_gb} ГБ`));
+          for (const g of m.gpus || []) {
+            card.appendChild(meter("видеокарта", g.util / 100, g.util + "%"));
+            if (g.mem_total_mb) card.appendChild(meter("видеопам.", g.mem_used_mb / g.mem_total_mb, `${(g.mem_used_mb / 1024).toFixed(1)} / ${(g.mem_total_mb / 1024).toFixed(1)} ГБ`));
+          }
+          if (typeof m.disk_free_gb === "number") card.appendChild(line("свободно на диске", m.disk_free_gb + " ГБ"));
+        }
+
+        if (a.online) {
+          const actions = el("div", "actions");
+          const btn = el("button", a.paused ? "resume" : "", a.paused ? "▶ Работать" : "⏸ Пауза");
+          btn.addEventListener("click", () => setPaused(a.name, !a.paused));
+          actions.appendChild(btn);
+          card.appendChild(actions);
+        }
         cards.appendChild(card);
       }
       out.push(cards);
@@ -752,7 +839,10 @@
         updateSendState();
       };
       ws.onmessage = (ev) => {
-        try { addMessage(JSON.parse(ev.data)); } catch (_) {}
+        let data;
+        try { data = JSON.parse(ev.data); } catch (_) { return; }
+        if (data.type === "presence") renderPresence(data.people);
+        else addMessage(data);
       };
       ws.onclose = () => {
         dot.classList.remove("on");

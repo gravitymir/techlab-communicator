@@ -32,6 +32,15 @@ pub struct AgentHeartbeat {
     status: Option<String>,
     #[serde(default)]
     address: Option<String>,
+    /// Fresh machine vitals (CPU, memory, GPU, disk, what it is doing).
+    #[serde(default)]
+    meta: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AgentPause {
+    name: String,
+    paused: bool,
 }
 
 /// Register (or re-register) an agent; returns its server-assigned id.
@@ -53,10 +62,18 @@ pub async fn agent_register(
         meta: body.meta.unwrap_or(serde_json::Value::Null),
         last_seen: now_ms(),
     };
-    state.agents.lock().unwrap().insert(id.clone(), agent);
+    let paused = state.is_paused(&agent.name);
+    {
+        // A restarted agent registers again under the same name: replace its old
+        // entry instead of leaving a stale offline twin on the panel. A chunk the
+        // old entry had claimed goes back on the board once its lease runs out.
+        let mut agents = state.agents.lock().unwrap();
+        agents.retain(|_, a| a.name != agent.name);
+        agents.insert(id.clone(), agent);
+    }
     (
         StatusCode::CREATED,
-        Json(serde_json::json!({ "agent_id": id })),
+        Json(serde_json::json!({ "agent_id": id, "paused": paused })),
     )
         .into_response()
 }
@@ -70,20 +87,40 @@ pub async fn agent_heartbeat(
     if !api_key_ok(&state, &headers) {
         return json_error(StatusCode::UNAUTHORIZED, "нужен X-Api-Key");
     }
-    let mut agents = state.agents.lock().unwrap();
-    match agents.get_mut(&body.agent_id) {
-        Some(a) => {
-            a.last_seen = now_ms();
-            if let Some(s) = body.status {
-                a.status = s;
-            }
-            if let Some(addr) = body.address {
-                a.address = addr;
-            }
-            StatusCode::NO_CONTENT.into_response()
+    let name = {
+        let mut agents = state.agents.lock().unwrap();
+        let Some(a) = agents.get_mut(&body.agent_id) else {
+            return json_error(StatusCode::NOT_FOUND, "агент не найден — зарегистрируйся заново");
+        };
+        a.last_seen = now_ms();
+        if let Some(s) = body.status {
+            a.status = s;
         }
-        None => json_error(StatusCode::NOT_FOUND, "агент не найден — зарегистрируйся заново"),
+        if let Some(addr) = body.address {
+            a.address = addr;
+        }
+        if let Some(meta) = body.meta {
+            a.meta = meta;
+        }
+        a.name.clone()
+    };
+    // The reply tells the agent whether it is paused, so a pause set in the
+    // panel takes effect within one heartbeat.
+    Json(serde_json::json!({ "paused": state.is_paused(&name) })).into_response()
+}
+
+/// Pause or resume an agent by name from the farm panel (logged-in people).
+/// A paused agent stays online but cannot claim jobs.
+pub async fn agent_pause(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<AgentPause>,
+) -> Response {
+    if crate::state::require_user(&state, &headers).is_none() {
+        return json_error(StatusCode::UNAUTHORIZED, "нужен вход в аккаунт");
     }
+    state.set_paused(body.name.trim(), body.paused);
+    Json(serde_json::json!({ "name": body.name.trim(), "paused": body.paused })).into_response()
 }
 
 /// List agents, marking each online/offline by its heartbeat age. Agents not
@@ -113,6 +150,7 @@ fn agents_view(state: &AppState) -> Vec<serde_json::Value> {
                 "address": a.address,
                 "status": a.status,
                 "online": online,
+                "paused": state.is_paused(&a.name),
                 "last_seen": a.last_seen,
                 "meta": a.meta,
             })
@@ -129,7 +167,9 @@ pub async fn board(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     state.requeue_expired_jobs();
     let agents = agents_view(&state);
     let jobs = state.jobs.lock().unwrap().clone();
-    Json(serde_json::json!({ "now": now_ms(), "agents": agents, "jobs": jobs })).into_response()
+    let people: serde_json::Value = serde_json::from_str(&state.presence_json()).unwrap_or_default();
+    Json(serde_json::json!({ "now": now_ms(), "agents": agents, "jobs": jobs, "people": people["people"] }))
+        .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -278,12 +318,15 @@ pub async fn job_claim(
     state.requeue_expired_jobs();
 
     // Look up the claiming agent's role first (separate lock, then released).
-    let agent_role = match state.agents.lock().unwrap().get(&body.agent_id) {
-        Some(a) => a.role.clone(),
+    let (agent_role, agent_name) = match state.agents.lock().unwrap().get(&body.agent_id) {
+        Some(a) => (a.role.clone(), a.name.clone()),
         None => {
             return json_error(StatusCode::BAD_REQUEST, "неизвестный агент — сначала register")
         }
     };
+    if state.is_paused(&agent_name) {
+        return json_error(StatusCode::LOCKED, "агент на паузе");
+    }
 
     let claimed = {
         let mut jobs = state.jobs.lock().unwrap();
