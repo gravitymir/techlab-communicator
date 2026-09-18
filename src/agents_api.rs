@@ -109,15 +109,15 @@ pub async fn agent_heartbeat(
     Json(serde_json::json!({ "paused": state.is_paused(&name) })).into_response()
 }
 
-/// Pause or resume an agent by name from the farm panel (logged-in people).
-/// A paused agent stays online but cannot claim jobs.
+/// Pause or resume an agent by name: from the farm panel (logged-in people) or
+/// from the farm CLI (API key). A paused agent stays online but cannot claim jobs.
 pub async fn agent_pause(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(body): Json<AgentPause>,
 ) -> Response {
-    if crate::state::require_user(&state, &headers).is_none() {
-        return json_error(StatusCode::UNAUTHORIZED, "нужен вход в аккаунт");
+    if !user_or_key(&state, &headers) {
+        return json_error(StatusCode::UNAUTHORIZED, "нужен вход или X-Api-Key");
     }
     state.set_paused(body.name.trim(), body.paused);
     Json(serde_json::json!({ "name": body.name.trim(), "paused": body.paused })).into_response()
