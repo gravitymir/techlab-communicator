@@ -33,11 +33,13 @@ DATA_DIR=/var/lib/techlab cargo run
 ```powershell
 cargo build --release
 .\install-autostart.ps1            # задача планировщика «Techlab Communicator»: старт при входе, без окна
+.\install-autostart.ps1 -AtBoot    # старт вместе с компьютером, ещё до входа в Windows (спросит UAC)
 .\install-autostart.ps1 -Remove    # убрать
 ```
 
 Задача запускает `run-server.cmd`, который держит сервер живым (перезапуск через 5 с
-после любого выхода) и пишет вывод в `data\server.log`. Права администратора не нужны.
+после любого выхода) и пишет вывод в `data\server.log`. Права администратора нужны только
+для `-AtBoot`; после него UAC спросят и `-Stop`, `-Start`, `-Remove`, а сам сервер работает без повышенных прав.
 Пересборка при работающем автозапуске (exe занят):
 
 ```powershell
