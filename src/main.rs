@@ -102,6 +102,7 @@ async fn main() {
         .unwrap_or(agents::DEFAULT_JOB_LEASE_SECS)
         * 1000;
     let open_keys = std::env::var("OPEN_KEYS").map(|v| v == "1").unwrap_or(false);
+    let open_registration = std::env::var("OPEN_REGISTRATION").map(|v| v == "1").unwrap_or(false);
 
     // Copies of files people share land here: INBOX_DIR, else the user's Downloads.
     // INBOX_DIR set to an empty value turns the copies off.
@@ -131,6 +132,8 @@ async fn main() {
         history: Mutex::new(history),
         channels: Mutex::new(channels),
         api_keys: Mutex::new(api_keys),
+        key_owners: Mutex::new(load_json(&data_dir.join("key_owners.json"))),
+        secrets: Mutex::new(load_json(&data_dir.join("secrets.json"))),
         users: Mutex::new(users),
         sessions: Mutex::new(sessions),
         rp_id,
@@ -141,6 +144,7 @@ async fn main() {
         jobs: Mutex::new(jobs),
         job_lease_ms,
         open_keys,
+        open_registration,
         files: Mutex::new(files),
         data_dir,
         inbox_dir,
@@ -168,6 +172,8 @@ async fn main() {
         .route("/api/passkey/login/start", post(passkey_routes::passkey_login_start))
         .route("/api/passkey/login/finish", post(passkey_routes::passkey_login_finish))
         .route("/api/messages", get(chat::get_messages).post(chat::post_message))
+        .route("/api/messages/:id/secret", post(chat::read_secret))
+        .route("/api/recipients", get(chat::recipients))
         .route("/api/keys", post(chat::create_key))
         .route("/api/channels", get(chat::channels_list).post(chat::channels_create))
         .route("/api/board", get(agents_api::board))

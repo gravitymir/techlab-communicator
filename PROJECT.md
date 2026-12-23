@@ -52,7 +52,8 @@ techlab-communicator/
 │   ├── agents.rs         ← данные Agent/Job/FileMeta и чистая логика (аренда задач) + тесты
 │   ├── files.rs          ← файлы: релей для агентов + обмен файлами в чате (телефон ⇄ компьютер)
 │   └── bin/
-│       └── agent.rs      ← второй бинарник: клиент-агент для воркера (register/heartbeat/claim/run)
+│       ├── agent.rs      ← второй бинарник: клиент-агент для воркера (register/heartbeat/claim/run)
+│       └── chat.rs       ← третий бинарник: чат из командной строки (watch/send/secret)
 ├── public/
 │   └── index.html      ← веб-интерфейс: экран входа + чат (HTML+CSS+JS в одном файле)
 └── data/               ← JSON-снапшоты состояния (в .gitignore, создаётся сам)
@@ -85,7 +86,7 @@ DATA_DIR=/var/lib/techlab cargo run
 | Метод | Путь            | Описание                                            |
 |-------|-----------------|-----------------------------------------------------|
 | GET   | `/api/health`   | Проверка живости.                                   |
-| POST  | `/api/register` | Создать аккаунт `{username, password}` → `{token, username}`. |
+| POST  | `/api/register` | Создать аккаунт `{username, password}` → `{token, username}`. Только с машины сервера (localhost), либо `OPEN_REGISTRATION=1`. |
 | POST  | `/api/login`    | Войти `{username, password}` → `{token, username}`. |
 | POST  | `/api/logout`   | Завершить сессию (заголовок `Authorization: Bearer <token>`). |
 | GET   | `/api/me`       | Кто я по токену → `{username}` (или 401).           |
@@ -94,7 +95,7 @@ DATA_DIR=/var/lib/techlab cargo run
 | POST  | `/api/passkey/login/start` · `/finish` | Вход по passkey (username-first). |
 | POST  | `/api/passkey/delete` | Удалить passkey по `cred_id` (нужен токен).   |
 | POST  | `/api/keys`     | Выдать новый API-ключ → `{ "api_key": "…" }`. Только с localhost (или `OPEN_KEYS=1`). |
-| GET   | `/api/messages` | История сообщений (JSON).                           |
+| GET   | `/api/messages` | История сообщений (JSON). Сессия или `X-Api-Key`.    |
 | POST  | `/api/messages` | Отправить сообщение ботом. Требует заголовок `X-Api-Key`. |
 | GET   | `/ws?token=…`   | WebSocket (нужен токен сессии): клиент шлёт `{text}`, получает поток сообщений. |
 

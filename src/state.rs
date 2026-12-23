@@ -29,6 +29,39 @@ pub struct ChatMessage {
     /// land in the default one.
     #[serde(default = "default_channel")]
     pub channel: String,
+    /// Addressee: only they and the sender see the message. None = everyone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// Verified sender of an addressed message: the account name or the key's
+    /// owner (`author` is free-form for bots, so it proves nothing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// The message carries a read-once secret: "waiting" or "read". The secret
+    /// itself is never part of the message, see `Secret`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+}
+
+impl ChatMessage {
+    /// May this viewer (account name or key owner; None = unnamed key) see it?
+    pub fn visible_to(&self, viewer: Option<&str>) -> bool {
+        let Some(to) = &self.to else { return true };
+        let Some(viewer) = viewer else { return false };
+        same_name(to, viewer) || self.from.as_deref().is_some_and(|f| same_name(f, viewer))
+    }
+}
+
+/// A read-once secret waiting for its addressee. Kept apart from the history so
+/// that no history or broadcast path can leak it; removed when it is read.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Secret {
+    pub message_id: String,
+    pub text: String,
+}
+
+/// Names are compared case-insensitively, like logins.
+pub fn same_name(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
 }
 
 /// Where messages go when no channel is given (and all pre-channel history).
@@ -82,6 +115,11 @@ pub struct AppState {
     pub channels: Mutex<Vec<String>>,
     /// API keys allowed to post over HTTP (for bots / agents).
     pub api_keys: Mutex<Vec<String>>,
+    /// Who an API key belongs to: key -> name. Keys without a name still work
+    /// but can't receive addressed messages.
+    pub key_owners: Mutex<HashMap<String, String>>,
+    /// Read-once secrets nobody has read yet.
+    pub secrets: Mutex<Vec<Secret>>,
     /// Registered accounts.
     pub users: Mutex<Vec<User>>,
     /// Active sessions: token -> username.
@@ -103,6 +141,8 @@ pub struct AppState {
     pub job_lease_ms: u64,
     /// Allow issuing API keys to any client, not just the server machine itself.
     pub open_keys: bool,
+    /// Allow creating accounts from any machine, not just the server itself.
+    pub open_registration: bool,
     /// Relayed file metadata (bytes live under data_dir/files/<id>).
     pub files: Mutex<Vec<agents::FileMeta>>,
     /// Where everything is persisted as JSON.
@@ -359,6 +399,11 @@ impl AppState {
     }
 
     pub fn record(&self, msg: ChatMessage) {
+        self.record_with_secret(msg, None);
+    }
+
+    /// Record a message together with its read-once secret, if it has one.
+    pub fn record_with_secret(&self, msg: ChatMessage, secret: Option<String>) {
         self.ensure_channel(&msg.channel);
         let mut history = self.history.lock().unwrap();
         history.push(msg.clone());
@@ -366,9 +411,78 @@ impl AppState {
         if let Ok(json) = serde_json::to_string(&*history) {
             persist(&self.messages_path(), &json);
         }
+        {
+            let mut secrets = self.secrets.lock().unwrap();
+            let before = secrets.len();
+            // A secret goes away with its message when the history is trimmed.
+            secrets.retain(|s| history.iter().any(|m| m.id == s.message_id));
+            let changed = before != secrets.len() || secret.is_some();
+            if let Some(text) = secret {
+                secrets.push(Secret { message_id: msg.id.clone(), text });
+            }
+            if changed {
+                self.save_secrets(&secrets);
+            }
+        }
         drop(history);
         // A send error just means nobody is currently listening — fine.
         let _ = self.tx.send(msg);
+    }
+
+    fn save_secrets(&self, secrets: &[Secret]) {
+        if let Ok(json) = serde_json::to_string(secrets) {
+            persist(&self.data_dir.join("secrets.json"), &json);
+        }
+    }
+
+    /// Hand out a secret and destroy it. Taking it under the lock means two
+    /// simultaneous readers can't both get it. None if it was already read.
+    pub fn take_secret(&self, message_id: &str) -> Option<String> {
+        let taken = {
+            let mut secrets = self.secrets.lock().unwrap();
+            let i = secrets.iter().position(|s| s.message_id == message_id)?;
+            let taken = secrets.remove(i);
+            self.save_secrets(&secrets);
+            taken
+        };
+        // Mark the message as read and show that to the sender and addressee.
+        let updated = {
+            let mut history = self.history.lock().unwrap();
+            let updated = history.iter_mut().find(|m| m.id == message_id).map(|m| {
+                m.secret = Some("read".to_string());
+                m.clone()
+            });
+            if let Ok(json) = serde_json::to_string(&*history) {
+                persist(&self.messages_path(), &json);
+            }
+            updated
+        };
+        if let Some(msg) = updated {
+            let _ = self.tx.send(msg);
+        }
+        Some(taken.text)
+    }
+
+    /// Everyone a message can be addressed to: accounts and named API keys.
+    pub fn recipients(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.users.lock().unwrap().iter().map(|u| u.username.clone()).collect();
+        names.extend(self.key_owners.lock().unwrap().values().cloned());
+        names.sort_by_key(|n| n.to_lowercase());
+        names.dedup_by(|a, b| same_name(a, b));
+        names
+    }
+
+    pub fn is_key_owner(&self, name: &str) -> bool {
+        self.key_owners.lock().unwrap().values().any(|n| same_name(n, name))
+    }
+
+    /// Record who a key belongs to.
+    pub fn name_key(&self, key: &str, name: &str) {
+        let mut owners = self.key_owners.lock().unwrap();
+        owners.insert(key.to_string(), name.to_string());
+        if let Ok(json) = serde_json::to_string(&*owners) {
+            persist(&self.data_dir.join("key_owners.json"), &json);
+        }
     }
 
     pub fn add_key(&self, key: String) {
@@ -473,6 +587,9 @@ pub fn make_message(author: &str, text: &str, source: &str, channel: &str) -> Ch
         source: source.to_string(),
         file: None,
         channel: channel.to_string(),
+        to: None,
+        from: None,
+        secret: None,
     }
 }
 
@@ -508,8 +625,34 @@ pub fn user_or_key(state: &AppState, headers: &HeaderMap) -> bool {
     require_user(state, headers).is_some() || api_key_ok(state, headers)
 }
 
+/// The name behind a request, for addressed messages: the account of a session
+/// or the owner of an API key. None for a key nobody has named.
+pub fn viewer_name(state: &AppState, headers: &HeaderMap) -> Option<String> {
+    if let Some(user) = require_user(state, headers) {
+        return Some(user);
+    }
+    if !api_key_ok(state, headers) {
+        return None;
+    }
+    let key = headers.get("x-api-key").and_then(|v| v.to_str().ok())?;
+    state.key_owners.lock().unwrap().get(key).cloned()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn addressed_messages_are_private() {
+        let mut m = super::make_message("dell", "привет", "api", "ферма");
+        assert!(m.visible_to(None) && m.visible_to(Some("anyone")));
+        m.to = Some("Server".into());
+        m.from = Some("dell".into());
+        assert!(m.visible_to(Some("server")) && m.visible_to(Some("Dell")));
+        assert!(!m.visible_to(Some("other")) && !m.visible_to(None));
+        // An unverified author name gives no access.
+        m.from = None;
+        assert!(!m.visible_to(Some("dell")));
+    }
+
     use super::*;
 
     #[test]

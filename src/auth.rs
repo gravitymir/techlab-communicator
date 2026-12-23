@@ -1,8 +1,9 @@
 //! Accounts: register, password login, logout, and "who am I".
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -18,10 +19,19 @@ pub struct AuthRequest {
 }
 
 /// Create an account, then log the new user straight in (returns a token).
+/// Only from the server machine itself, unless OPEN_REGISTRATION=1: an account
+/// gives access to the whole chat history.
 pub async fn register(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(body): Json<AuthRequest>,
 ) -> Response {
+    if !state.open_registration && !peer.ip().is_loopback() {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "новый аккаунт можно создать только на компьютере сервера",
+        );
+    }
     let username = body.username.trim().to_string();
     if username.is_empty() || username.chars().count() > 32 {
         return json_error(StatusCode::BAD_REQUEST, "имя должно быть от 1 до 32 символов");
@@ -29,7 +39,7 @@ pub async fn register(
     if body.password.chars().count() < 4 {
         return json_error(StatusCode::BAD_REQUEST, "пароль должен быть не короче 4 символов");
     }
-    if state.find_user(&username).is_some() {
+    if state.find_user(&username).is_some() || state.is_key_owner(&username) {
         return json_error(StatusCode::CONFLICT, "такое имя уже занято");
     }
 

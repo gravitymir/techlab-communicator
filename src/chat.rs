@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, Query, State};
+use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -13,15 +13,24 @@ use serde::Deserialize;
 use tokio::sync::broadcast;
 
 use crate::state::{
-    api_key_ok, channel_name, device_label, json_error, make_message, require_user, user_or_key, AppState,
-    DEFAULT_CHANNEL,
+    api_key_ok, channel_name, device_label, json_error, make_message, require_user, same_name, user_or_key,
+    viewer_name, AppState, DEFAULT_CHANNEL,
 };
 
-/// What a bot sends over HTTP to post a message (author is free-form here).
-#[derive(Debug, Deserialize)]
+/// What a bot sends over HTTP to post a message (author is free-form here; for
+/// a logged-in person it is ignored and the account name is used).
+#[derive(Deserialize)]
 pub struct IncomingMessage {
+    #[serde(default)]
     author: String,
+    #[serde(default)]
     text: String,
+    /// Addressee (account or key owner); everyone if absent.
+    #[serde(default)]
+    to: Option<String>,
+    /// Read-once part, only for the addressee; destroyed once read.
+    #[serde(default)]
+    secret: Option<String>,
     /// Channel to post in (created on first use); default channel if absent.
     #[serde(default)]
     channel: Option<String>,
@@ -68,8 +77,18 @@ pub async fn health() -> impl IntoResponse {
 }
 
 /// Recent message history as JSON (for bots / agents to catch up), optionally one channel.
-pub async fn get_messages(State(state): State<Arc<AppState>>, Query(q): Query<MessagesQuery>) -> Response {
-    let history = state.history.lock().unwrap().clone();
+/// Needs a login or an API key, like the channel list.
+pub async fn get_messages(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<MessagesQuery>,
+) -> Response {
+    if !user_or_key(&state, &headers) {
+        return json_error(StatusCode::UNAUTHORIZED, "нужен вход или X-Api-Key");
+    }
+    let viewer = viewer_name(&state, &headers);
+    let mut history = state.history.lock().unwrap().clone();
+    history.retain(|m| m.visible_to(viewer.as_deref()));
     match q.channel.as_deref().map(channel_name) {
         None => Json(history).into_response(),
         Some(Some(channel)) => Json(history.into_iter().filter(|m| m.channel == channel).collect::<Vec<_>>()).into_response(),
@@ -77,7 +96,7 @@ pub async fn get_messages(State(state): State<Arc<AppState>>, Query(q): Query<Me
     }
 }
 
-/// Post a message over HTTP. Requires a valid API key in `X-Api-Key`.
+/// Post a message over HTTP. Requires a valid API key in `X-Api-Key` (or a login).
 /// This is the agent-friendly entry point: a bot can drive the chat
 /// with a plain `curl`.
 pub async fn post_message(
@@ -85,19 +104,75 @@ pub async fn post_message(
     headers: HeaderMap,
     Json(body): Json<IncomingMessage>,
 ) -> Response {
-    if !api_key_ok(&state, &headers) {
+    let user = require_user(&state, &headers);
+    if user.is_none() && !api_key_ok(&state, &headers) {
         return json_error(StatusCode::UNAUTHORIZED, "invalid or missing X-Api-Key");
     }
-    if body.text.trim().is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "text is empty");
+    let secret = body.secret.filter(|s| !s.trim().is_empty());
+    let to = body.to.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    if secret.is_some() && to.is_none() {
+        return json_error(StatusCode::BAD_REQUEST, "секрету нужен адресат: поле to");
     }
+    let to = match to {
+        None => None,
+        Some(name) => match state.recipients().into_iter().find(|r| same_name(r, name)) {
+            Some(known) => Some(known),
+            None => return json_error(StatusCode::NOT_FOUND, "нет такого адресата, список: GET /api/recipients"),
+        },
+    };
+    let text = match body.text.trim() {
+        "" if secret.is_some() => "Одноразовое сообщение",
+        "" => return json_error(StatusCode::BAD_REQUEST, "text is empty"),
+        text => text,
+    };
     let channel = match pick_channel(body.channel.as_deref()) {
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    let msg = make_message(&body.author, &body.text, "api", &channel);
-    state.record(msg.clone());
+    let mut msg = match &user {
+        Some(name) => make_message(name, text, "web", &channel),
+        None => make_message(&body.author, text, "api", &channel),
+    };
+    if to.is_some() {
+        msg.from = viewer_name(&state, &headers);
+        msg.to = to;
+        msg.secret = secret.as_ref().map(|_| "waiting".to_string());
+    }
+    state.record_with_secret(msg.clone(), secret);
     (StatusCode::CREATED, Json(msg)).into_response()
+}
+
+/// Read a secret, once: only the addressee gets it, and it is destroyed at that
+/// moment. POST, so link previews, HEAD and download managers can't burn it.
+pub async fn read_secret(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !user_or_key(&state, &headers) {
+        return json_error(StatusCode::UNAUTHORIZED, "нужен вход или X-Api-Key");
+    }
+    let viewer = viewer_name(&state, &headers);
+    let msg = state.history.lock().unwrap().iter().find(|m| m.id == id).cloned();
+    let Some(msg) = msg.filter(|m| m.secret.is_some() && m.visible_to(viewer.as_deref())) else {
+        return json_error(StatusCode::NOT_FOUND, "нет такого секрета");
+    };
+    let addressee = matches!((&msg.to, &viewer), (Some(to), Some(v)) if same_name(to, v));
+    if !addressee {
+        return json_error(StatusCode::FORBIDDEN, "секрет может прочитать только адресат");
+    }
+    match state.take_secret(&id) {
+        Some(secret) => Json(serde_json::json!({ "secret": secret })).into_response(),
+        None => json_error(StatusCode::GONE, "секрет уже прочитан и удалён"),
+    }
+}
+
+/// Names a message can be addressed to.
+pub async fn recipients(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !user_or_key(&state, &headers) {
+        return json_error(StatusCode::UNAUTHORIZED, "нужен вход или X-Api-Key");
+    }
+    Json(state.recipients()).into_response()
 }
 
 /// List channels (people and bots).
@@ -126,11 +201,19 @@ pub async fn channels_create(
     (status, Json(serde_json::json!({ "name": channel, "created": created }))).into_response()
 }
 
+#[derive(Debug, Deserialize)]
+pub struct KeyQuery {
+    /// Who the key is for, so messages can be addressed to them.
+    #[serde(default)]
+    name: Option<String>,
+}
+
 /// Issue a fresh API key. Only requests from the server machine itself are
 /// served (hand the key to other machines out of band), unless OPEN_KEYS=1.
 pub async fn create_key(
     State(state): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Query(q): Query<KeyQuery>,
 ) -> Response {
     if !state.open_keys && !peer.ip().is_loopback() {
         return json_error(
@@ -138,11 +221,28 @@ pub async fn create_key(
             "ключи выдаются только с машины сервера (или запусти с OPEN_KEYS=1)",
         );
     }
+    let name = q.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+    if let Some(name) = name {
+        // A name lets its holder read messages addressed to it, so even with
+        // OPEN_KEYS=1 other machines can't pick one.
+        if !peer.ip().is_loopback() {
+            return json_error(StatusCode::FORBIDDEN, "именные ключи выдаются только с машины сервера");
+        }
+        if name.chars().count() > 32 {
+            return json_error(StatusCode::BAD_REQUEST, "имя должно быть от 1 до 32 символов");
+        }
+        if state.recipients().iter().any(|r| same_name(r, name)) {
+            return json_error(StatusCode::CONFLICT, "такое имя уже занято");
+        }
+    }
     let key = uuid::Uuid::new_v4().to_string().replace('-', "");
     state.add_key(key.clone());
+    if let Some(name) = name {
+        state.name_key(&key, name);
+    }
     (
         StatusCode::CREATED,
-        Json(serde_json::json!({ "api_key": key })),
+        Json(serde_json::json!({ "api_key": key, "name": name })),
     )
         .into_response()
 }
@@ -175,7 +275,7 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, username: St
     // 1. Replay recent history of every channel to the newcomer; the client
     //    sorts messages into channels itself.
     let history = state.history.lock().unwrap().clone();
-    for msg in history {
+    for msg in history.into_iter().filter(|m| m.visible_to(Some(&username))) {
         if let Ok(text) = serde_json::to_string(&msg) {
             if sender.send(Message::Text(text)).await.is_err() {
                 return;
@@ -185,10 +285,12 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, username: St
 
     // 2. Forward new messages and presence changes to this client.
     let mut rx = state.tx.subscribe();
+    let viewer = username.clone();
     let mut send_task = tokio::spawn(async move {
         loop {
             let text = tokio::select! {
                 msg = rx.recv() => match msg {
+                    Ok(msg) if !msg.visible_to(Some(&viewer)) => continue,
                     Ok(msg) => match serde_json::to_string(&msg) {
                         Ok(text) => text,
                         Err(_) => continue,
