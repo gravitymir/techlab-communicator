@@ -10,7 +10,7 @@ use axum::Json;
 use serde::Deserialize;
 
 use crate::agents;
-use crate::state::{api_key_ok, json_error, now_ms, user_or_key, AppState};
+use crate::state::{api_key_ok, json_error, now_ms, require_user, user_or_key, viewer_name, AppState};
 
 #[derive(Debug, Deserialize)]
 pub struct AgentRegister {
@@ -23,6 +23,9 @@ pub struct AgentRegister {
     status: Option<String>,
     #[serde(default)]
     meta: Option<serde_json::Value>,
+    /// The id this agent had before the server forgot it: its jobs move over.
+    #[serde(default)]
+    previous_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,6 +74,14 @@ pub async fn agent_register(
         agents.retain(|_, a| a.name != agent.name);
         agents.insert(id.clone(), agent);
     }
+    if let Some(old) = body.previous_id.filter(|old| !old.is_empty()) {
+        for job in state.jobs.lock().unwrap().iter_mut() {
+            if job.claimed_by.as_ref() == Some(&old) {
+                job.claimed_by = Some(id.clone());
+            }
+        }
+        state.save_jobs();
+    }
     (
         StatusCode::CREATED,
         Json(serde_json::json!({ "agent_id": id, "paused": paused })),
@@ -105,8 +116,16 @@ pub async fn agent_heartbeat(
         a.name.clone()
     };
     // The reply tells the agent whether it is paused, so a pause set in the
-    // panel takes effect within one heartbeat.
-    Json(serde_json::json!({ "paused": state.is_paused(&name) })).into_response()
+    // panel takes effect within one heartbeat; the same goes for cancelled jobs.
+    let cancelled: Vec<String> = state
+        .jobs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|j| j.status == "cancelled" && j.claimed_by.as_deref() == Some(body.agent_id.as_str()))
+        .map(|j| j.id.clone())
+        .collect();
+    Json(serde_json::json!({ "paused": state.is_paused(&name), "cancelled": cancelled })).into_response()
 }
 
 /// Pause or resume an agent by name: from the farm panel (logged-in people) or
@@ -185,6 +204,8 @@ pub struct JobPost {
     target_role: Option<String>,
     #[serde(default)]
     file_id: Option<String>,
+    #[serde(default)]
+    retries: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -242,6 +263,8 @@ pub async fn job_post(
         from_agent,
         from_address,
         target_role: body.target_role.filter(|r| !r.trim().is_empty()),
+        posted_by: viewer_name(&state, &headers),
+        retries: body.retries.min(10),
         status: "open".to_string(),
         claimed_by: None,
         result: serde_json::Value::Null,
@@ -280,7 +303,7 @@ pub async fn job_list(
             filter
                 .role
                 .as_deref()
-                .map(|r| j.target_role.is_none() || j.target_role.as_deref() == Some(r))
+                .map(|r| j.target_role.as_deref().map_or(true, |t| agents::has_role(r, t)))
                 .unwrap_or(true)
         })
         .collect();
@@ -337,7 +360,7 @@ pub async fn job_claim(
             }
             Some(j) => {
                 if let Some(role) = &j.target_role {
-                    if role != &agent_role {
+                    if !agents::has_role(&agent_role, role) {
                         return json_error(StatusCode::FORBIDDEN, "роль агента не подходит");
                     }
                 }
@@ -372,21 +395,58 @@ pub async fn job_done(
             None => return json_error(StatusCode::NOT_FOUND, "задача не найдена"),
             Some(j) => {
                 let owner = j.claimed_by.as_deref() == Some(body.agent_id.as_str())
-                    || j.from_agent == body.agent_id;
+                    || (!j.from_agent.is_empty() && j.from_agent == body.agent_id);
                 if !owner {
                     return json_error(StatusCode::FORBIDDEN, "не твоя задача");
                 }
-                j.status = body.status.unwrap_or_else(|| "done".to_string());
-                j.result = body.result;
+                agents::finish(j, body.status.as_deref().unwrap_or("done"), body.result, now_ms());
+                j.clone()
+            }
+        }
+    };
+    // Free the agent again, unless it has more jobs running.
+    let busy = state
+        .jobs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|j| j.status == "claimed" && j.claimed_by.as_deref() == Some(body.agent_id.as_str()));
+    if let Some(a) = state.agents.lock().unwrap().get_mut(&body.agent_id) {
+        a.status = if busy { "busy" } else { "free" }.to_string();
+    }
+    state.save_jobs();
+    Json(updated).into_response()
+}
+
+/// Call a job off: by a logged-in person, or by the key owner who posted it. A
+/// machine working on it is told with its next heartbeat and stops.
+pub async fn job_cancel(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let person = require_user(&state, &headers).is_some();
+    if !person && !api_key_ok(&state, &headers) {
+        return json_error(StatusCode::UNAUTHORIZED, "нужен вход или X-Api-Key");
+    }
+    let who = viewer_name(&state, &headers);
+    let cancelled = {
+        let mut jobs = state.jobs.lock().unwrap();
+        match jobs.iter_mut().find(|j| j.id == id) {
+            None => return json_error(StatusCode::NOT_FOUND, "задача не найдена"),
+            Some(j) if !person && j.posted_by.is_some() && j.posted_by != who => {
+                return json_error(StatusCode::FORBIDDEN, "не твоя задача")
+            }
+            Some(j) if !agents::is_unfinished(j) => {
+                return json_error(StatusCode::CONFLICT, "задача уже закрыта")
+            }
+            Some(j) => {
+                j.status = "cancelled".to_string();
                 j.updated_ms = now_ms();
                 j.clone()
             }
         }
     };
-    // Free the agent again.
-    if let Some(a) = state.agents.lock().unwrap().get_mut(&body.agent_id) {
-        a.status = "free".to_string();
-    }
     state.save_jobs();
-    Json(updated).into_response()
+    Json(cancelled).into_response()
 }

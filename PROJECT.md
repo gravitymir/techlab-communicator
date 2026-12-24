@@ -31,7 +31,7 @@
   attestation «none». Крипточасть покрыта тестами (`src/passkey.rs`)
 - Состояние — **в памяти**, но зеркалится на диск в JSON (без БД): история,
   аккаунты (с passkey), сессии и ключи переживают рестарт
-- Клиент-агент (`src/bin/agent.rs`) — отдельный бинарник на **ureq** (blocking
+- Агент (`src/bin/agent/`) — отдельный бинарник на **ureq** (blocking
   HTTP, без TLS); `cargo run` по-прежнему = сервер (`default-run` в Cargo.toml)
 
 ## Структура
@@ -53,7 +53,8 @@ techlab-communicator/
 │   ├── files.rs          ← файлы: релей для агентов + обмен файлами в чате (телефон ⇄ компьютер)
 │   ├── relay.rs          ← передача файлов для chat и agent (к серверу не относится)
 │   └── bin/
-│       ├── agent.rs      ← второй бинарник: клиент-агент для воркера (register/heartbeat/claim/run)
+│       ├── agent/        ← агент для машины-исполнителя: main.rs (работа), kinds.rs (виды работ и
+│       │                   параметры), service.rs (автозапуск), vitals.rs (показатели)
 │       └── chat.rs       ← третий бинарник: чат из командной строки (watch/send/secret)
 ├── public/
 │   └── index.html      ← веб-интерфейс: экран входа + чат (HTML+CSS+JS в одном файле)
@@ -104,14 +105,15 @@ DATA_DIR=/var/lib/techlab cargo run
 
 | Метод | Путь | Описание |
 |-------|------|----------|
-| POST | `/api/agents/register` | `{name, role, address, status?, meta?}` → `{agent_id}`. |
-| POST | `/api/agents/heartbeat` | `{agent_id, status?, address?}` — держит агента онлайн. |
+| POST | `/api/agents/register` | `{name, role, address, status?, meta?, previous_id?}` → `{agent_id}`. `role` — виды работ через запятую. |
+| POST | `/api/agents/heartbeat` | `{agent_id, status?, address?, meta?}` → `{paused, cancelled}` — держит агента онлайн. |
 | GET  | `/api/agents` | Список агентов с `online` (по таймауту `AGENT_TTL_SECS`, 30с). |
-| POST | `/api/jobs` | Создать задачу `{title, payload?, from_agent?, target_role?, file_id?}`. Результат агента — см. README. |
+| POST | `/api/jobs` | Создать задачу `{title, payload?, from_agent?, target_role?, file_id?, retries?}`. Результат агента — см. README. |
 | GET  | `/api/jobs?status=open&role=worker` | Список задач с фильтрами. |
 | GET  | `/api/jobs/:id` | Одна задача (постер опрашивает статус/результат). |
 | POST | `/api/jobs/:id/claim` | `{agent_id}` — атомарно забрать открытую задачу (409 если занята). |
 | POST | `/api/jobs/:id/done` | `{agent_id, result?, status?}` — закрыть свою задачу. |
+| POST | `/api/jobs/:id/cancel` | Отменить: тот, кто поставил, или вошедший в чат. |
 | POST | `/api/files?name=…` | Залить файл (стрим в тело, без лимита размера) → `{file_id, size}`. |
 | GET  | `/api/files/:id` | Скачать файл (стрим). |
 | GET  | `/api/files/:id/meta` | Метаданные файла. |
@@ -164,18 +166,16 @@ DATA_DIR=/var/lib/techlab cargo run
       рестарт, presence живёт в памяти. Проверено curl'ом сквозняком:
       два агента → задача с файлом → claim (повтор → 409) → скачивание
       байт-в-байт → done с результатом; отказ по роли (403); heartbeat (204/404).
-- [x] **Клиент-агент** (`src/bin/agent.rs`, бинарник `agent` в этом же проекте):
-      сам регистрируется, шлёт heartbeat в фоне (не даёт истечь аренде даже при
-      долгой задаче; пере-регистрируется, если сервер забыл), опрашивает доску по
-      своей роли, берёт задачу, качает входной файл и запускает команду `ON_JOB`
-      (задача ему приходит через env: `JOB_ID/TITLE/PAYLOAD/FROM_ADDRESS/FILE_ID/FILE_PATH`),
-      код возврата → `done`/`failed`. Настройка целиком через env. HTTP-клиент —
-      `ureq` без TLS (по локалке http). Проверено сквозняком: агент на доске
-      `online/free` → сам забрал задачу → скачал файл → выполнил команду → `done`.
+- [x] **Агент** (`src/bin/agent/`): виды работ в `agent.json` на самой машине, проверка
+      отправителя, параметры без командной строки, лимит времени, отмена, несколько заданий
+      сразу, показатели машины, автозапуск. Описание — в README.
+- [x] **Доска**: `retries`, отмена (`/cancel`), `posted_by` по ключу, список видов в роли агента;
+      после перезапуска сервера агент сохраняет свои задания (`previous_id`).
 
 ## Что дальше (не сделано)
 
 - [x] **Каналы** (`#общий`, `#ферма`, свои), счётчики непрочитанного; **панель фермы** (машины, прогресс роликов, оценка времени).
+- [ ] **Автообновление агента** на машинах-исполнителях.
 - [ ] **HTTPS** — нужен для входа по passkey и вообще с телефона (на `localhost`
       passkey работает без HTTPS, по сети — уже нет).
 - [x] **`/api/keys` только с машины сервера** (loopback); `OPEN_KEYS=1` возвращает старое поведение.
@@ -188,11 +188,8 @@ DATA_DIR=/var/lib/techlab cargo run
 
 ## Важные заметки
 
-- **`farm.exe` — это НЕ из этого репозитория.** Рабочий клиент рендер-фермы
-  (`farm.exe`, подкоманды `submit`/`agent`/`collect`/`render`, Blender + ffmpeg) —
-  отдельный Cargo-проект `…\rust\space travelers\farm\` (пакет `farm`), в репозитории
-  `space travelers`. Здешние `agent` и `chat` — независимые, более простые клиенты того
-  же HTTP API. Таргета `farm` тут нет и не было. Не путать при «где исходник клиента».
+- **`farm.exe` больше не нужен.** Это был отдельный клиент для Blender из репозитория
+  `space-travelers` (`farm/`); с 24.12.2026 его заменяет универсальный `agent` отсюда.
 - **Бэкап состояния:** `chat --as <имя> export backup.json` / `import backup.json`
   (`--force` — перезаписать). Папка `data/` в git не хранится; это способ не потерять
   аккаунты/ключи/историю/задания и переносить их между машинами. Тела из `data/files/`

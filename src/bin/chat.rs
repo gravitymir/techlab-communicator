@@ -24,10 +24,16 @@ const USAGE: &str = "\
   chat --as <имя> put <путь>                              загрузить файл на сервер, напечатать его file_id
   chat --as <имя> get <file_id> [<куда>]                  скачать файл (существующий не перезапишет)
 
-  chat --as <имя> job --title <название> --role <роль> [--file <путь>] [--payload <файл.json или ->]
-                                                          поставить задание, напечатать его id
+  chat --as <имя> job --title <название> --role <вид работы> [--file <путь>]
+       [--payload <файл.json или ->] [--split <от>-<до> --by <сколько>] [--retries <n>]
+                                                          поставить задание, напечатать его id. С --split
+                                                          по заданию на каждую часть: параметры first и last;
+                                                          --retries: сколько раз повторить упавшее
   chat --as <имя> wait <id>...                            дождаться заданий, по строке JSON на каждое;
                                                           код 1, если хоть одно не удалось
+  chat --as <имя> cancel <id>...                          отменить свои задания, начатые тоже
+  chat --as <имя> fetch <папка> <id>... [--flat]          скачать файлы готовых заданий: каждое в свою
+                                                          подпапку, с --flat все вместе (кадры ролика)
   chat --as <имя> jobs                                    задания на доске, по строке JSON
 
   chat --as <имя> export <файл.json>                      сохранить состояние сервера (аккаунты, ключи,
@@ -36,7 +42,7 @@ const USAGE: &str = "\
                                                           (--force — перезаписать то, что уже есть)
 
 Ключ берётся из <имя>-key.txt в папке data сервера: DATA_DIR, иначе ./data, иначе data
-рядом с программой или выше. Адрес сервера: SERVER (по умолчанию http://localhost:4000).
+рядом с программой или выше. Адрес сервера: SERVER (по умолчанию http://127.0.0.1:4000).
 Показанные сообщения запоминаются в <имя>-seen.json, поэтому перезапуск watch ничего
 не теряет и не повторяет.
 ";
@@ -46,6 +52,8 @@ const POLL: Duration = Duration::from_secs(2);
 const FAILURES_TO_REPORT: u32 = 5;
 /// Failed polls in a row before `wait` gives up: about five minutes.
 const WAIT_ERRORS: u32 = 150;
+/// The board remembers 500 jobs; one split must not push the others out.
+const MAX_PARTS: u32 = 200;
 
 #[derive(Debug, PartialEq)]
 enum Cmd {
@@ -54,7 +62,17 @@ enum Cmd {
     Secret { id: String },
     Put { path: String },
     Get { id: String, to: Option<String> },
-    Job { title: String, role: String, file: Option<String>, payload: Option<String> },
+    Job {
+        title: String,
+        role: String,
+        file: Option<String>,
+        payload: Option<String>,
+        /// Inclusive ranges, one job each; empty = one job without a range.
+        parts: Vec<(u32, u32)>,
+        retries: u32,
+    },
+    Cancel { ids: Vec<String> },
+    Fetch { dir: String, ids: Vec<String>, flat: bool },
     Wait { ids: Vec<String> },
     Jobs,
     Export { path: String },
@@ -85,7 +103,8 @@ fn main() {
 fn parse_args(args: &[String]) -> Result<(String, Cmd), String> {
     let (mut name, mut to, mut channel, mut secret) = (None, None, None, false);
     let (mut file, mut title, mut role, mut payload) = (None, None, None, None);
-    let mut force = false;
+    let (mut split, mut by, mut retries) = (None, None, 0);
+    let (mut force, mut flat) = (false, false);
     let mut flags: Vec<&str> = Vec::new();
     let mut words: Vec<&str> = Vec::new();
     let mut it = args.iter();
@@ -100,7 +119,11 @@ fn parse_args(args: &[String]) -> Result<(String, Cmd), String> {
             "--title" => title = Some(value()?),
             "--role" => role = Some(value()?),
             "--payload" => payload = Some(value()?),
+            "--split" => split = Some(value()?),
+            "--by" => by = Some(number(&value()?)?),
+            "--retries" => retries = number(&value()?)?,
             "--force" => force = true,
+            "--flat" => flat = true,
             flag if flag.starts_with("--") => return Err(format!("неизвестный параметр {flag}")),
             word => words.push(word),
         }
@@ -116,7 +139,8 @@ fn parse_args(args: &[String]) -> Result<(String, Cmd), String> {
     // Don't silently drop a misplaced flag.
     let allowed: &[&str] = match words.first() {
         Some(&"send") => &["--to", "--channel", "--secret", "--file"],
-        Some(&"job") => &["--title", "--role", "--file", "--payload"],
+        Some(&"job") => &["--title", "--role", "--file", "--payload", "--split", "--by", "--retries"],
+        Some(&"fetch") => &["--flat"],
         Some(&"import") => &["--force"],
         _ => &[],
     };
@@ -135,10 +159,18 @@ fn parse_args(args: &[String]) -> Result<(String, Cmd), String> {
         ["job"] => Cmd::Job {
             title: title.ok_or("заданию нужно название: --title")?,
             // Without a role any machine could take it, even one that can't do it.
-            role: role.ok_or("заданию нужна роль исполнителя: --role")?,
+            role: role.ok_or("заданию нужен вид работы: --role")?,
             file,
             payload,
+            parts: match (split, by) {
+                (None, None) => Vec::new(),
+                (Some(range), Some(by)) => parts(&range, by)?,
+                _ => return Err("--split и --by нужны вместе".into()),
+            },
+            retries,
         },
+        ["cancel", ids @ ..] if !ids.is_empty() => Cmd::Cancel { ids: owned(ids) },
+        ["fetch", dir, ids @ ..] if !ids.is_empty() => Cmd::Fetch { dir: dir.to_string(), ids: owned(ids), flat },
         ["wait", ids @ ..] if !ids.is_empty() => Cmd::Wait { ids: owned(ids) },
         ["jobs"] => Cmd::Jobs,
         ["export", path] => Cmd::Export { path: path.to_string() },
@@ -147,6 +179,23 @@ fn parse_args(args: &[String]) -> Result<(String, Cmd), String> {
         other => return Err(format!("непонятная команда: {}", other.join(" "))),
     };
     Ok((name, cmd))
+}
+
+fn number(s: &str) -> Result<u32, String> {
+    s.parse().map_err(|_| format!("нужно число, а не {s}"))
+}
+
+/// "21-100" by 30 -> 21-50, 51-80, 81-100.
+fn parts(range: &str, by: u32) -> Result<Vec<(u32, u32)>, String> {
+    let (first, last) = range.split_once('-').ok_or("--split пишется так: 21-100")?;
+    let (first, last) = (number(first)?, number(last)?);
+    if by == 0 || first > last {
+        return Err(format!("нельзя разбить {range} по {by}"));
+    }
+    if (last - first) / by >= MAX_PARTS {
+        return Err(format!("больше {MAX_PARTS} частей, увеличь --by"));
+    }
+    Ok((first..=last).step_by(by as usize).map(|f| (f, f.saturating_add(by - 1).min(last))).collect())
 }
 
 fn run(name: &str, cmd: Cmd) -> Result<(), String> {
@@ -161,7 +210,7 @@ fn run(name: &str, cmd: Cmd) -> Result<(), String> {
     let data = find_data_dir(name)?;
     let key_path = data.join(format!("{name}-key.txt"));
     let key = std::fs::read_to_string(&key_path).map_err(|e| format!("{}: {e}", key_path.display()))?;
-    let server = std::env::var("SERVER").unwrap_or_else(|_| "http://localhost:4000".to_string());
+    let server = std::env::var("SERVER").unwrap_or_else(|_| "http://127.0.0.1:4000".to_string()); // "localhost" costs 2 s a call on Windows
     let client = Client {
         http: ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build(),
         server: server.trim().trim_end_matches('/').to_string(),
@@ -207,8 +256,8 @@ fn run(name: &str, cmd: Cmd) -> Result<(), String> {
             println!("{} ({size} байт)", path.display());
             Ok(())
         }
-        Cmd::Job { title, role, file, payload } => {
-            let payload: Value = match payload.as_deref() {
+        Cmd::Job { title, role, file, payload, parts, retries } => {
+            let mut payload: Value = match payload.as_deref() {
                 None => Value::Null,
                 Some("-") => serde_json::from_str(&read_stdin()?).map_err(|e| format!("payload: {e}"))?,
                 Some(path) => {
@@ -217,9 +266,23 @@ fn run(name: &str, cmd: Cmd) -> Result<(), String> {
                 }
             };
             let file_id = file.map(|path| client.upload(&path)).transpose()?;
-            let body = json!({ "title": title, "target_role": role, "payload": payload, "file_id": file_id });
-            let job = client.call("POST", "/api/jobs", Some(&body))?;
-            println!("{}", id_of(&job));
+            let post = |title: &str, payload: &Value| -> Result<(), String> {
+                let body = json!({ "title": title, "target_role": role, "payload": payload,
+                    "file_id": file_id, "retries": retries });
+                let job = client.call("POST", "/api/jobs", Some(&body))?;
+                println!("{}", id_of(&job));
+                Ok(())
+            };
+            if parts.is_empty() {
+                post(&title, &payload)?;
+            } else if !(payload.is_null() || payload.is_object()) {
+                return Err("для --split параметры должны быть объектом JSON".into());
+            }
+            for (first, last) in parts {
+                payload["first"] = json!(first);
+                payload["last"] = json!(last);
+                post(&format!("{title} {first}-{last}"), &payload)?;
+            }
             let agents = client.call("GET", "/api/agents", None).unwrap_or_default();
             if !has_worker(&agents, &role) {
                 eprintln!("внимание: сейчас нет машины на связи с ролью «{role}», задание будет ждать");
@@ -227,6 +290,20 @@ fn run(name: &str, cmd: Cmd) -> Result<(), String> {
             Ok(())
         }
         Cmd::Wait { ids } => wait(&client, ids),
+        Cmd::Cancel { ids } => {
+            let mut failed = 0;
+            for id in ids {
+                match client.call("POST", &format!("/api/jobs/{}/cancel", relay::enc(&id)), None) {
+                    Ok(_) => println!("отменено {id}"),
+                    Err(e) => {
+                        eprintln!("{id}: {e}");
+                        failed += 1;
+                    }
+                }
+            }
+            if failed > 0 { Err(format!("не отменено: {failed}")) } else { Ok(()) }
+        }
+        Cmd::Fetch { dir, ids, flat } => fetch(&client, Path::new(&dir), &ids, flat),
         Cmd::Jobs => {
             for job in client.call("GET", "/api/jobs", None)?.as_array().into_iter().flatten() {
                 emit(&job_line(job))?;
@@ -389,12 +466,49 @@ fn wait(client: &Client, mut ids: Vec<String>) -> Result<(), String> {
     if failed > 0 { Err(format!("не удалось заданий: {failed}")) } else { Ok(()) }
 }
 
+/// Download what the finished jobs left on the server. Files already here are
+/// skipped, so an interrupted run can simply be repeated.
+fn fetch(client: &Client, dir: &Path, ids: &[String], flat: bool) -> Result<(), String> {
+    let board = client.call("GET", "/api/jobs", None)?;
+    let http = relay::http();
+    let mut taken = BTreeSet::new();
+    let (mut got, mut unfinished) = (0, 0);
+    for id in ids {
+        let job = board.as_array().into_iter().flatten().find(|j| id_of(j) == id);
+        let job = job.ok_or_else(|| format!("{id}: такого задания на доске нет"))?;
+        if job["status"] != "done" {
+            eprintln!("{id}: ещё не готово или не удалось ({})", job["status"].as_str().unwrap_or("?"));
+            unfinished += 1;
+            continue;
+        }
+        let title = relay::sanitize_name(job["title"].as_str().unwrap_or(id));
+        let short = id.get(..8).unwrap_or(id);
+        let into = if flat { dir.to_path_buf() } else { dir.join(format!("{title} [{short}]")) };
+        std::fs::create_dir_all(&into).map_err(|e| format!("{}: {e}", into.display()))?;
+        for file in job["result"]["files"].as_array().into_iter().flatten() {
+            let path = into.join(relay::sanitize_name(file["name"].as_str().unwrap_or("file")));
+            if !taken.insert(path.clone()) {
+                return Err(format!("{}: файл с таким именем есть в двух заданиях, убери --flat", path.display()));
+            }
+            if path.exists() {
+                continue;
+            }
+            relay::download(&http, &client.server, &client.key, file["file_id"].as_str().unwrap_or_default(), &path)?;
+            got += 1;
+        }
+    }
+    println!("скачано файлов: {got}, папка {}", dir.display());
+    if unfinished > 0 { Err(format!("заданий без результата: {unfinished}")) } else { Ok(()) }
+}
+
 fn job_line(job: &Value) -> Value {
     pick(job, &["id", "title", "status", "target_role", "file_id", "result"])
 }
 
 fn has_worker(agents: &Value, role: &str) -> bool {
-    agents.as_array().into_iter().flatten().any(|a| a["online"] == true && a["role"] == role)
+    agents.as_array().into_iter().flatten().any(|a| {
+        a["online"] == true && a["role"].as_str().is_some_and(|roles| roles.split(',').any(|r| r.trim() == role))
+    })
 }
 
 /// Print every new message addressed to `name`, one JSON object per line.
@@ -522,8 +636,13 @@ mod tests {
         let send = Cmd::Send { to: Some("dell".into()), channel: None, secret: true, file: None };
         assert_eq!(parse("--as server send --to dell --secret"), Ok(("server".into(), send)));
         assert_eq!(parse("--as server secret ab-1"), Ok(("server".into(), Cmd::Secret { id: "ab-1".into() })));
-        let job = Cmd::Job { title: "t".into(), role: "r".into(), file: Some("a.zip".into()), payload: None };
+        let job = Cmd::Job { title: "t".into(), role: "r".into(), file: Some("a.zip".into()), payload: None, parts: vec![], retries: 0 };
         assert_eq!(parse("--as x job --title t --role r --file a.zip"), Ok(("x".into(), job)));
+        let split = Cmd::Job { title: "t".into(), role: "r".into(), file: None, payload: None, parts: vec![(21, 50), (51, 60)], retries: 2 };
+        assert_eq!(parse("--as x job --title t --role r --split 21-60 --by 30 --retries 2"), Ok(("x".into(), split)));
+        assert_eq!(parse("--as x cancel a"), Ok(("x".into(), Cmd::Cancel { ids: vec!["a".into()] })));
+        let fetch = Cmd::Fetch { dir: "out".into(), ids: vec!["a".into()], flat: true };
+        assert_eq!(parse("--as x fetch out a --flat"), Ok(("x".into(), fetch)));
         assert_eq!(parse("--as x wait a b"), Ok(("x".into(), Cmd::Wait { ids: vec!["a".into(), "b".into()] })));
         assert_eq!(parse("--as x get f"), Ok(("x".into(), Cmd::Get { id: "f".into(), to: None })));
         assert_eq!(parse("--as x export b.json"), Ok(("x".into(), Cmd::Export { path: "b.json".into() })));
@@ -536,7 +655,9 @@ mod tests {
         // A secret or a flag in the wrong place must not turn into a public message.
         for line in ["watch", "--as server", "--as server send --secret", "--as server send --too dell",
             "--as server send --to", "--as ../x watch", "--as server watch --to dell", "--as server send hello",
-            "--as x put a --to dell", "--as x job --title t", "--as x job --role r", "--as x wait", "--as x get",
+            "--as x put a --to dell", "--as x cancel", "--as x fetch out",
+            "--as x job --title t --role r --split 1-10", "--as x job --title t --role r --split 5-1 --by 2",
+            "--as x job --title t --role r --split 1-1000 --by 1", "--as x job --title t --role r --split 1-5 --by 0", "--as x job --title t", "--as x job --role r", "--as x wait", "--as x get",
             "--as x export", "--as x import", "--as x export a --force", "--as x watch --force"]
         {
             assert!(parse(line).is_err(), "{line}");
@@ -548,6 +669,8 @@ mod tests {
         let agents = json!([{ "online": false, "role": "calc" }, { "online": true, "role": "blender" }]);
         assert!(has_worker(&agents, "blender"));
         assert!(!has_worker(&agents, "calc"));
+        let many = json!([{ "online": true, "role": "blender,calc" }]);
+        assert!(has_worker(&many, "calc") && !has_worker(&many, "cal"));
     }
 
     #[test]

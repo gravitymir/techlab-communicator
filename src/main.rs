@@ -143,6 +143,7 @@ async fn main() {
         agent_ttl_ms,
         jobs: Mutex::new(jobs),
         job_lease_ms,
+        started_ms: state::now_ms(),
         open_keys,
         open_registration,
         files: Mutex::new(files),
@@ -202,6 +203,7 @@ async fn main() {
         .route("/api/jobs/:id", get(agents_api::job_get))
         .route("/api/jobs/:id/claim", post(agents_api::job_claim))
         .route("/api/jobs/:id/done", post(agents_api::job_done))
+        .route("/api/jobs/:id/cancel", post(agents_api::job_cancel))
         // file relay (fallback transport) — no body size limit on upload
         .route(
             "/api/files",

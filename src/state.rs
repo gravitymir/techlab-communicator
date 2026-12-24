@@ -139,6 +139,8 @@ pub struct AppState {
     pub jobs: Mutex<Vec<agents::Job>>,
     /// How long a claimed job may go without a heartbeat from its claimer (ms).
     pub job_lease_ms: u64,
+    /// When this server started (unix ms).
+    pub started_ms: u64,
     /// Allow issuing API keys to any client, not just the server machine itself.
     pub open_keys: bool,
     /// Allow creating accounts from any machine, not just the server itself.
@@ -274,7 +276,13 @@ impl AppState {
             .collect();
         let mut changed = false;
         for job in self.jobs.lock().unwrap().iter_mut() {
-            let claimer_seen = job.claimed_by.as_ref().and_then(|id| seen.get(id).copied());
+            // Right after a restart no agent is registered yet: count from the
+            // start, so they get a full lease to come back and keep their jobs.
+            let claimer_seen = job
+                .claimed_by
+                .as_ref()
+                .and_then(|id| seen.get(id).copied())
+                .or_else(|| (job.updated_ms < self.started_ms).then_some(self.started_ms));
             if agents::claim_expired(job, claimer_seen, now, self.job_lease_ms) {
                 println!("job {} ({}) requeued: claimer went silent", job.id, job.title);
                 job.status = "open".to_string();
@@ -311,7 +319,7 @@ impl AppState {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|j| j.status == "open" || j.status == "claimed")
+                .filter(|j| agents::is_unfinished(j))
                 .filter_map(|j| j.file_id.clone()),
         );
         let mut gone = agents::expired_files(&self.files.lock().unwrap(), &in_use, now_ms(), ttl_ms);

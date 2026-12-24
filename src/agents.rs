@@ -37,11 +37,39 @@ pub fn claim_expired(job: &Job, claimer_last_seen: Option<u64>, now_ms: u64, lea
     }
 }
 
+/// Still waiting for a machine or being worked on.
+pub fn is_unfinished(job: &Job) -> bool {
+    job.status == "open" || job.status == "claimed"
+}
+
+/// Whether a machine takes jobs for `target`: its role is a comma-separated
+/// list of the kinds of work it does, e.g. "blender,gravicad".
+pub fn has_role(agent_role: &str, target: &str) -> bool {
+    agent_role.split(',').any(|r| r.trim() == target.trim())
+}
+
+/// Record what the claimer reported. A failed job with retries left goes back
+/// on the board (its last result stays visible); a cancelled one stays cancelled.
+pub fn finish(job: &mut Job, status: &str, result: serde_json::Value, now_ms: u64) {
+    job.result = result;
+    job.updated_ms = now_ms;
+    if job.status == "cancelled" {
+        return;
+    }
+    if status == "failed" && job.retries > 0 {
+        job.retries -= 1;
+        job.status = "open".to_string();
+        job.claimed_by = None;
+    } else {
+        job.status = status.to_string();
+    }
+}
+
 /// Index of the job to evict when the board is full: the oldest finished job,
 /// or the oldest job at all if nothing is finished.
 pub fn eviction_index(jobs: &[Job]) -> usize {
     jobs.iter()
-        .position(|j| j.status == "done" || j.status == "failed")
+        .position(|j| !is_unfinished(j))
         .unwrap_or(0)
 }
 
@@ -95,7 +123,13 @@ pub struct Job {
     /// Optional role filter: only agents with this role may claim it.
     #[serde(default)]
     pub target_role: Option<String>,
-    /// "open" | "claimed" | "done" | "failed".
+    /// Who posted it: the owner of the API key, so it can't be made up.
+    #[serde(default)]
+    pub posted_by: Option<String>,
+    /// How many more times a failure puts the job back on the board.
+    #[serde(default)]
+    pub retries: u32,
+    /// "open" | "claimed" | "done" | "failed" | "cancelled".
     pub status: String,
     /// Agent id that claimed the job.
     #[serde(default)]
@@ -151,6 +185,8 @@ mod tests {
             from_agent: String::new(),
             from_address: String::new(),
             target_role: None,
+            posted_by: None,
+            retries: 0,
             status: status.into(),
             claimed_by: Some("a".into()),
             result: serde_json::Value::Null,
@@ -182,6 +218,31 @@ mod tests {
         // Only claimed jobs expire.
         assert!(!claim_expired(&job("open", 0), None, 1_000_000, lease));
         assert!(!claim_expired(&job("done", 0), None, 1_000_000, lease));
+    }
+
+    #[test]
+    fn failures_retry_and_cancel_is_final() {
+        let null = serde_json::Value::Null;
+        let mut j = Job { retries: 1, ..job("claimed", 0) };
+        finish(&mut j, "failed", null.clone(), 5);
+        assert_eq!((j.status.as_str(), j.retries, j.claimed_by.is_none(), j.updated_ms), ("open", 0, true, 5));
+        j.status = "claimed".into();
+        finish(&mut j, "failed", null.clone(), 6);
+        assert_eq!(j.status, "failed");
+        let mut j = Job { retries: 1, ..job("cancelled", 0) };
+        finish(&mut j, "failed", null.clone(), 7);
+        assert_eq!(j.status, "cancelled");
+        let mut j = Job { retries: 1, ..job("claimed", 0) };
+        finish(&mut j, "done", null, 8);
+        assert_eq!(j.status, "done");
+    }
+
+    #[test]
+    fn roles_are_a_list() {
+        assert!(has_role("blender", "blender"));
+        assert!(has_role("blender, gravicad", "gravicad"));
+        assert!(!has_role("blender,gravicad", "grav"));
+        assert!(!has_role("", "blender"));
     }
 
     #[test]

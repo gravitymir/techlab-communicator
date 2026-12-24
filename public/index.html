@@ -633,7 +633,7 @@
         farmEl.replaceChildren(el("div", "empty", "Нет связи с сервером."));
         return;
       }
-      farmEl.replaceChildren(...renderAgents(data), ...renderPeople(data), ...renderClips(data));
+      farmEl.replaceChildren(...renderAgents(data), ...renderPeople(data), ...renderJobs(data), ...renderClips(data));
     }
 
     function renderPeople(data) {
@@ -704,7 +704,8 @@
         title.append(dot, el("span", "", a.name));
         card.appendChild(title);
         if (a.paused) title.appendChild(el("span", "chip paused", "пауза"));
-        const job = data.jobs.find((j) => j.status === "claimed" && j.claimed_by === a.id);
+        const mine = data.jobs.filter((j) => j.status === "claimed" && j.claimed_by === a.id);
+        const job = mine[0];
         if (!a.online) {
           card.appendChild(line("не на связи", fmtDuration((data.now - a.last_seen) / 1000) + " назад"));
         } else if (job) {
@@ -714,6 +715,7 @@
         } else {
           card.appendChild(line("состояние", a.paused ? "на паузе, задач не берёт" : "свободна, ждёт задач"));
         }
+        if (a.online && mine.length > 1) card.appendChild(line("заданий сразу", String(mine.length)));
         if (speeds[a.name]) card.appendChild(line("скорость", speeds[a.name] + " с/кадр"));
 
         // Vitals the agent reports with each heartbeat.
@@ -738,6 +740,47 @@
         cards.appendChild(card);
       }
       out.push(cards);
+      return out;
+    }
+
+    async function cancelJob(job) {
+      if (!confirm(`Отменить задание «${job.title}»?`)) return;
+      await fetch(`/api/jobs/${job.id}/cancel`, { method: "POST", headers: authHeader() }).catch(() => null);
+      refreshFarm();
+    }
+
+    // Every job that is not a chunk of a clip; clips have their own section.
+    function renderJobs(data) {
+      const rank = { claimed: 0, open: 1 };
+      const jobs = data.jobs
+        .filter((j) => !chunkOf(j))
+        .sort((a, b) => ((rank[a.status] ?? 2) - (rank[b.status] ?? 2)) || (b.updated_ms - a.updated_ms));
+      if (!jobs.length) return [];
+      const out = [el("h2", "", "Задания")];
+      const names = Object.fromEntries(data.agents.map((a) => [a.id, a.name]));
+      const labels = { open: "в очереди", claimed: "считается", done: "готово", failed: "сбой", cancelled: "отменено" };
+      for (const j of jobs.slice(0, 20)) {
+        const card = el("div", "card clip");
+        card.appendChild(el("div", "title", j.title));
+        const chips = el("div", "chips");
+        const color = { claimed: " claimed", failed: " failed" }[j.status] || "";
+        chips.appendChild(el("span", "chip" + color, labels[j.status] || j.status));
+        if (j.target_role) chips.appendChild(el("span", "chip", j.target_role));
+        if (j.posted_by) chips.appendChild(el("span", "chip", "от " + j.posted_by));
+        const machine = names[j.claimed_by] || (j.result && j.result.agent);
+        if (machine && j.status !== "open") chips.appendChild(el("span", "chip", machine));
+        card.appendChild(chips);
+        const error = j.result && j.result.error;
+        if (error && j.status !== "done") card.appendChild(line("причина", error));
+        if (j.status === "open" || j.status === "claimed") {
+          const actions = el("div", "actions");
+          const btn = el("button", "", "✕ Отменить");
+          btn.addEventListener("click", () => cancelJob(j));
+          actions.appendChild(btn);
+          card.appendChild(actions);
+        }
+        out.push(card);
+      }
       return out;
     }
 

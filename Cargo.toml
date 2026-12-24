@@ -2,8 +2,8 @@
 name = "techlab-communicator"
 version = "0.1.0"
 edition = "2021"
-# The server is the default `cargo run`; the agent is a second binary
-# (`cargo run --bin agent`). Without this, two binaries make `cargo run` ambiguous.
+# The server is the default `cargo run`; the agent and the chat
+# client are extra binaries (`cargo run --bin agent`). Without this, they make `cargo run` ambiguous.
 default-run = "techlab-communicator"
 
 [dependencies]
@@ -22,3 +22,5 @@ getrandom = "0.4.3"
 base64 = "0.22"
 tokio-util = { version = "0.7.19", features = ["io"] }
 ureq = { version = "^2", default-features = false }
+# Machine vitals the agent shows on the farm panel.
+sysinfo = { version = "0.39.6", default-features = false, features = ["system", "disk"] }
