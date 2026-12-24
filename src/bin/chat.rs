@@ -486,7 +486,7 @@ fn fetch(client: &Client, dir: &Path, ids: &[String], flat: bool) -> Result<(), 
         let into = if flat { dir.to_path_buf() } else { dir.join(format!("{title} [{short}]")) };
         std::fs::create_dir_all(&into).map_err(|e| format!("{}: {e}", into.display()))?;
         for file in job["result"]["files"].as_array().into_iter().flatten() {
-            let path = into.join(relay::sanitize_name(file["name"].as_str().unwrap_or("file")));
+            let path = into.join(local_name(file["name"].as_str().unwrap_or("file"), short, flat));
             if !taken.insert(path.clone()) {
                 return Err(format!("{}: файл с таким именем есть в двух заданиях, убери --flat", path.display()));
             }
@@ -499,6 +499,11 @@ fn fetch(client: &Client, dir: &Path, ids: &[String], flat: bool) -> Result<(), 
     }
     println!("скачано файлов: {got}, папка {}", dir.display());
     if unfinished > 0 { Err(format!("заданий без результата: {unfinished}")) } else { Ok(()) }
+}
+
+/// Every long job leaves a `job.log`, so in one shared folder it carries the job's id.
+fn local_name(name: &str, short_id: &str, flat: bool) -> String {
+    if flat && name == "job.log" { format!("job-{short_id}.log") } else { relay::sanitize_name(name) }
 }
 
 fn job_line(job: &Value) -> Value {
@@ -628,6 +633,13 @@ mod tests {
 
     fn parse(line: &str) -> Result<(String, Cmd), String> {
         parse_args(&line.split_whitespace().map(String::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn logs_of_split_parts_do_not_collide() {
+        assert_eq!(local_name("job.log", "68744ee6", true), "job-68744ee6.log");
+        assert_eq!(local_name("job.log", "68744ee6", false), "job.log");
+        assert_eq!(local_name("frame_0001.png", "68744ee6", true), "frame_0001.png");
     }
 
     #[test]
