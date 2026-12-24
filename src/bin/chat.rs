@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde_json::{json, Map, Value};
 
 #[path = "../relay.rs"]
@@ -28,6 +29,11 @@ const USAGE: &str = "\
   chat --as <имя> wait <id>...                            дождаться заданий, по строке JSON на каждое;
                                                           код 1, если хоть одно не удалось
   chat --as <имя> jobs                                    задания на доске, по строке JSON
+
+  chat --as <имя> export <файл.json>                      сохранить состояние сервера (аккаунты, ключи,
+                                                          история, каналы, задания…) в один файл
+  chat --as <имя> import <файл.json> [--force]            восстановить состояние из файла на этой машине
+                                                          (--force — перезаписать то, что уже есть)
 
 Ключ берётся из <имя>-key.txt в папке data сервера: DATA_DIR, иначе ./data, иначе data
 рядом с программой или выше. Адрес сервера: SERVER (по умолчанию http://localhost:4000).
@@ -51,6 +57,8 @@ enum Cmd {
     Job { title: String, role: String, file: Option<String>, payload: Option<String> },
     Wait { ids: Vec<String> },
     Jobs,
+    Export { path: String },
+    Import { path: String, force: bool },
 }
 
 struct Client {
@@ -77,6 +85,7 @@ fn main() {
 fn parse_args(args: &[String]) -> Result<(String, Cmd), String> {
     let (mut name, mut to, mut channel, mut secret) = (None, None, None, false);
     let (mut file, mut title, mut role, mut payload) = (None, None, None, None);
+    let mut force = false;
     let mut flags: Vec<&str> = Vec::new();
     let mut words: Vec<&str> = Vec::new();
     let mut it = args.iter();
@@ -91,6 +100,7 @@ fn parse_args(args: &[String]) -> Result<(String, Cmd), String> {
             "--title" => title = Some(value()?),
             "--role" => role = Some(value()?),
             "--payload" => payload = Some(value()?),
+            "--force" => force = true,
             flag if flag.starts_with("--") => return Err(format!("неизвестный параметр {flag}")),
             word => words.push(word),
         }
@@ -107,6 +117,7 @@ fn parse_args(args: &[String]) -> Result<(String, Cmd), String> {
     let allowed: &[&str] = match words.first() {
         Some(&"send") => &["--to", "--channel", "--secret", "--file"],
         Some(&"job") => &["--title", "--role", "--file", "--payload"],
+        Some(&"import") => &["--force"],
         _ => &[],
     };
     if let Some(flag) = flags.iter().find(|f| !allowed.contains(f)) {
@@ -130,6 +141,8 @@ fn parse_args(args: &[String]) -> Result<(String, Cmd), String> {
         },
         ["wait", ids @ ..] if !ids.is_empty() => Cmd::Wait { ids: owned(ids) },
         ["jobs"] => Cmd::Jobs,
+        ["export", path] => Cmd::Export { path: path.to_string() },
+        ["import", path] => Cmd::Import { path: path.to_string(), force },
         [] => return Err("нужна команда, например watch или send".into()),
         other => return Err(format!("непонятная команда: {}", other.join(" "))),
     };
@@ -137,6 +150,14 @@ fn parse_args(args: &[String]) -> Result<(String, Cmd), String> {
 }
 
 fn run(name: &str, cmd: Cmd) -> Result<(), String> {
+    // Export/import touch the data folder on disk, not the server, so they don't
+    // need a key or even a reachable server — import also runs on a fresh machine.
+    match &cmd {
+        Cmd::Export { path } => return export_state(name, path),
+        Cmd::Import { path, force } => return import_state(name, path, *force),
+        _ => {}
+    }
+
     let data = find_data_dir(name)?;
     let key_path = data.join(format!("{name}-key.txt"));
     let key = std::fs::read_to_string(&key_path).map_err(|e| format!("{}: {e}", key_path.display()))?;
@@ -212,7 +233,112 @@ fn run(name: &str, cmd: Cmd) -> Result<(), String> {
             }
             Ok(())
         }
+        // Handled before the client is built.
+        Cmd::Export { .. } | Cmd::Import { .. } => unreachable!(),
     }
+}
+
+/// Largest single file pulled into an export bundle (keys/JSON are tiny; this is
+/// only a guard against someone having dropped a huge file into the data root).
+const MAX_EXPORT_FILE: u64 = 32 * 1024 * 1024;
+
+/// The data folder to export from / import into: DATA_DIR or the one holding this
+/// name's key, else ./data (so import works before any key exists).
+fn io_data_dir(name: &str) -> PathBuf {
+    find_data_dir(name).unwrap_or_else(|_| {
+        std::env::var("DATA_DIR").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("data"))
+    })
+}
+
+/// Bundle every top-level file of the data folder (accounts, keys, sessions,
+/// history, channels, jobs, secrets…) into one JSON file. The `data/files/`
+/// bodies are a subdirectory, so they are skipped — they are transient (TTL) and
+/// can be large; copy that folder by hand if you need the bodies too.
+fn export_state(name: &str, out: &str) -> Result<(), String> {
+    let dir = io_data_dir(name);
+    if !dir.is_dir() {
+        return Err(format!("папки данных нет: {} (укажи её через DATA_DIR)", dir.display()));
+    }
+    let mut bundle_files = Map::new();
+    let mut skipped_big = 0u32;
+    for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let meta = entry.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            continue; // skip the files/ bodies subdir and anything else nested
+        }
+        if meta.len() > MAX_EXPORT_FILE {
+            eprintln!("пропускаю большой файл: {} ({} байт)", entry.file_name().to_string_lossy(), meta.len());
+            skipped_big += 1;
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().to_string();
+        let bytes = std::fs::read(entry.path()).map_err(|e| format!("{fname}: {e}"))?;
+        bundle_files.insert(fname, Value::String(B64.encode(bytes)));
+    }
+    let count = bundle_files.len();
+    let bundle = json!({
+        "techlab_export": 1,
+        "created_ms": now_ms(),
+        "source_dir": dir.display().to_string(),
+        "files": bundle_files,
+    });
+    let pretty = serde_json::to_vec_pretty(&bundle).map_err(|e| e.to_string())?;
+    std::fs::write(out, pretty).map_err(|e| format!("{out}: {e}"))?;
+    eprintln!("экспортировано {count} файл(ов) из {} в {out}", dir.display());
+    if skipped_big > 0 {
+        eprintln!("(пропущено больших файлов: {skipped_big})");
+    }
+    eprintln!("примечание: тела файлов из data/files/ в бэкап не входят (временные); копируй папку руками при нужде");
+    Ok(())
+}
+
+/// Restore files from an export bundle into the data folder. Existing files are
+/// kept unless --force, so this never silently clobbers a running server.
+fn import_state(name: &str, inp: &str, force: bool) -> Result<(), String> {
+    let raw = std::fs::read_to_string(inp).map_err(|e| format!("{inp}: {e}"))?;
+    let bundle: Value = serde_json::from_str(&raw).map_err(|e| format!("{inp}: не читается как бэкап: {e}"))?;
+    if bundle.get("techlab_export").is_none() {
+        return Err(format!("{inp} не похож на бэкап techlab (нет поля techlab_export)"));
+    }
+    let files = bundle
+        .get("files")
+        .and_then(|f| f.as_object())
+        .ok_or("в бэкапе нет раздела files")?;
+
+    let dir = io_data_dir(name);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let (mut wrote, mut skipped) = (0u32, 0u32);
+    for (fname, val) in files {
+        // The names come from our own export, but never trust them blindly.
+        if fname.is_empty() || fname.contains(['/', '\\', ':']) || fname.contains("..") {
+            eprintln!("пропускаю подозрительное имя: {fname}");
+            continue;
+        }
+        let target = dir.join(fname);
+        if target.exists() && !force {
+            eprintln!("уже есть, пропускаю: {fname}");
+            skipped += 1;
+            continue;
+        }
+        let encoded = val.as_str().ok_or_else(|| format!("файл {fname} в бэкапе не строкой"))?;
+        let bytes = B64.decode(encoded).map_err(|e| format!("{fname}: {e}"))?;
+        std::fs::write(&target, bytes).map_err(|e| format!("{}: {e}", target.display()))?;
+        eprintln!("восстановлен: {fname}");
+        wrote += 1;
+    }
+    eprintln!("импорт в {}: записано {wrote}, пропущено {skipped}", dir.display());
+    if skipped > 0 {
+        eprintln!("часть файлов уже была на месте; чтобы перезаписать, повтори с --force");
+    }
+    Ok(())
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn read_stdin() -> Result<String, String> {
@@ -400,6 +526,9 @@ mod tests {
         assert_eq!(parse("--as x job --title t --role r --file a.zip"), Ok(("x".into(), job)));
         assert_eq!(parse("--as x wait a b"), Ok(("x".into(), Cmd::Wait { ids: vec!["a".into(), "b".into()] })));
         assert_eq!(parse("--as x get f"), Ok(("x".into(), Cmd::Get { id: "f".into(), to: None })));
+        assert_eq!(parse("--as x export b.json"), Ok(("x".into(), Cmd::Export { path: "b.json".into() })));
+        assert_eq!(parse("--as x import b.json"), Ok(("x".into(), Cmd::Import { path: "b.json".into(), force: false })));
+        assert_eq!(parse("--as x import b.json --force"), Ok(("x".into(), Cmd::Import { path: "b.json".into(), force: true })));
     }
 
     #[test]
@@ -407,7 +536,8 @@ mod tests {
         // A secret or a flag in the wrong place must not turn into a public message.
         for line in ["watch", "--as server", "--as server send --secret", "--as server send --too dell",
             "--as server send --to", "--as ../x watch", "--as server watch --to dell", "--as server send hello",
-            "--as x put a --to dell", "--as x job --title t", "--as x job --role r", "--as x wait", "--as x get"]
+            "--as x put a --to dell", "--as x job --title t", "--as x job --role r", "--as x wait", "--as x get",
+            "--as x export", "--as x import", "--as x export a --force", "--as x watch --force"]
         {
             assert!(parse(line).is_err(), "{line}");
         }
