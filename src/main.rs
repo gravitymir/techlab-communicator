@@ -153,6 +153,22 @@ async fn main() {
         paused_agents: Mutex::new(paused_agents),
     });
 
+    // Relayed files pile up otherwise. FILE_TTL_DAYS=0 keeps them forever.
+    let file_ttl_days = std::env::var("FILE_TTL_DAYS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(agents::DEFAULT_FILE_TTL_DAYS);
+    if file_ttl_days > 0 {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut hourly = tokio::time::interval(std::time::Duration::from_secs(3600));
+            loop {
+                hourly.tick().await;
+                state.sweep_files(file_ttl_days.saturating_mul(24 * 3600 * 1000));
+            }
+        });
+    }
+
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)

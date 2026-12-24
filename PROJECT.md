@@ -51,6 +51,7 @@ techlab-communicator/
 │   ├── agents_api.rs     ← маршруты агентов, доски задач и /api/board для панели фермы
 │   ├── agents.rs         ← данные Agent/Job/FileMeta и чистая логика (аренда задач) + тесты
 │   ├── files.rs          ← файлы: релей для агентов + обмен файлами в чате (телефон ⇄ компьютер)
+│   ├── relay.rs          ← передача файлов для chat и agent (к серверу не относится)
 │   └── bin/
 │       ├── agent.rs      ← второй бинарник: клиент-агент для воркера (register/heartbeat/claim/run)
 │       └── chat.rs       ← третий бинарник: чат из командной строки (watch/send/secret)
@@ -106,7 +107,7 @@ DATA_DIR=/var/lib/techlab cargo run
 | POST | `/api/agents/register` | `{name, role, address, status?, meta?}` → `{agent_id}`. |
 | POST | `/api/agents/heartbeat` | `{agent_id, status?, address?}` — держит агента онлайн. |
 | GET  | `/api/agents` | Список агентов с `online` (по таймауту `AGENT_TTL_SECS`, 30с). |
-| POST | `/api/jobs` | Создать задачу `{title, payload?, from_agent?, target_role?, file_id?}`. |
+| POST | `/api/jobs` | Создать задачу `{title, payload?, from_agent?, target_role?, file_id?}`. Результат агента — см. README. |
 | GET  | `/api/jobs?status=open&role=worker` | Список задач с фильтрами. |
 | GET  | `/api/jobs/:id` | Одна задача (постер опрашивает статус/результат). |
 | POST | `/api/jobs/:id/claim` | `{agent_id}` — атомарно забрать открытую задачу (409 если занята). |

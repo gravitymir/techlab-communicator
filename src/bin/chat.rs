@@ -1,5 +1,5 @@
 //! The communicator from the command line, for Claude sessions and scripts:
-//! wait for personal messages, send messages, read one-time secrets.
+//! personal messages, one-time secrets, files, and jobs for the farm.
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
@@ -9,13 +9,25 @@ use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
+#[path = "../relay.rs"]
+mod relay;
+
 const USAGE: &str = "\
 Коммуникатор из командной строки.
 
   chat --as <имя> watch                                   ждать личные сообщения, по строке JSON на каждое
-  chat --as <имя> send [--to <кому>] [--channel <канал>] [--secret]
+  chat --as <имя> send [--to <кому>] [--channel <канал>] [--secret] [--file <путь>]
                                                           отправить текст из stdin (без --to увидят все)
   chat --as <имя> secret <id>                             прочитать одноразовый секрет (второй раз не выйдет)
+
+  chat --as <имя> put <путь>                              загрузить файл на сервер, напечатать его file_id
+  chat --as <имя> get <file_id> [<куда>]                  скачать файл (существующий не перезапишет)
+
+  chat --as <имя> job --title <название> --role <роль> [--file <путь>] [--payload <файл.json или ->]
+                                                          поставить задание, напечатать его id
+  chat --as <имя> wait <id>...                            дождаться заданий, по строке JSON на каждое;
+                                                          код 1, если хоть одно не удалось
+  chat --as <имя> jobs                                    задания на доске, по строке JSON
 
 Ключ берётся из <имя>-key.txt в папке data сервера: DATA_DIR, иначе ./data, иначе data
 рядом с программой или выше. Адрес сервера: SERVER (по умолчанию http://localhost:4000).
@@ -26,12 +38,19 @@ const USAGE: &str = "\
 const POLL: Duration = Duration::from_secs(2);
 /// Failed polls in a row before watch reports it: longer than a quick restart.
 const FAILURES_TO_REPORT: u32 = 5;
+/// Failed polls in a row before `wait` gives up: about five minutes.
+const WAIT_ERRORS: u32 = 150;
 
 #[derive(Debug, PartialEq)]
 enum Cmd {
     Watch,
-    Send { to: Option<String>, channel: Option<String>, secret: bool },
+    Send { to: Option<String>, channel: Option<String>, secret: bool, file: Option<String> },
     Secret { id: String },
+    Put { path: String },
+    Get { id: String, to: Option<String> },
+    Job { title: String, role: String, file: Option<String>, payload: Option<String> },
+    Wait { ids: Vec<String> },
+    Jobs,
 }
 
 struct Client {
@@ -57,6 +76,8 @@ fn main() {
 
 fn parse_args(args: &[String]) -> Result<(String, Cmd), String> {
     let (mut name, mut to, mut channel, mut secret) = (None, None, None, false);
+    let (mut file, mut title, mut role, mut payload) = (None, None, None, None);
+    let mut flags: Vec<&str> = Vec::new();
     let mut words: Vec<&str> = Vec::new();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -66,8 +87,15 @@ fn parse_args(args: &[String]) -> Result<(String, Cmd), String> {
             "--to" => to = Some(value()?),
             "--channel" => channel = Some(value()?),
             "--secret" => secret = true,
+            "--file" => file = Some(value()?),
+            "--title" => title = Some(value()?),
+            "--role" => role = Some(value()?),
+            "--payload" => payload = Some(value()?),
             flag if flag.starts_with("--") => return Err(format!("неизвестный параметр {flag}")),
             word => words.push(word),
+        }
+        if arg.starts_with("--") && arg != "--as" {
+            flags.push(arg);
         }
     }
     let name = name.ok_or("нужно имя владельца ключа: --as <имя>")?;
@@ -75,15 +103,34 @@ fn parse_args(args: &[String]) -> Result<(String, Cmd), String> {
     if name.is_empty() || name.contains(['/', '\\', ':']) || name.contains("..") {
         return Err(format!("плохое имя: {name}"));
     }
-    let send_flags = to.is_some() || channel.is_some() || secret;
+    // Don't silently drop a misplaced flag.
+    let allowed: &[&str] = match words.first() {
+        Some(&"send") => &["--to", "--channel", "--secret", "--file"],
+        Some(&"job") => &["--title", "--role", "--file", "--payload"],
+        _ => &[],
+    };
+    if let Some(flag) = flags.iter().find(|f| !allowed.contains(f)) {
+        return Err(format!("{flag} не подходит к этой команде"));
+    }
+    let owned = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let cmd = match words.as_slice() {
         ["send"] if secret && to.is_none() => return Err("секрету нужен получатель: --to <кому>".into()),
-        ["send"] => Cmd::Send { to, channel, secret },
-        // Don't silently drop a misplaced flag.
-        ["watch"] | ["secret", _] if send_flags => return Err("--to, --channel и --secret только для send".into()),
+        ["send"] => Cmd::Send { to, channel, secret, file },
         ["watch"] => Cmd::Watch,
         ["secret", id] => Cmd::Secret { id: id.to_string() },
-        [] => return Err("нужна команда: watch, send или secret".into()),
+        ["put", path] => Cmd::Put { path: path.to_string() },
+        ["get", id] => Cmd::Get { id: id.to_string(), to: None },
+        ["get", id, path] => Cmd::Get { id: id.to_string(), to: Some(path.to_string()) },
+        ["job"] => Cmd::Job {
+            title: title.ok_or("заданию нужно название: --title")?,
+            // Without a role any machine could take it, even one that can't do it.
+            role: role.ok_or("заданию нужна роль исполнителя: --role")?,
+            file,
+            payload,
+        },
+        ["wait", ids @ ..] if !ids.is_empty() => Cmd::Wait { ids: owned(ids) },
+        ["jobs"] => Cmd::Jobs,
+        [] => return Err("нужна команда, например watch или send".into()),
         other => return Err(format!("непонятная команда: {}", other.join(" "))),
     };
     Ok((name, cmd))
@@ -101,13 +148,11 @@ fn run(name: &str, cmd: Cmd) -> Result<(), String> {
     };
     match cmd {
         Cmd::Watch => watch(&client, name, &data.join(format!("{name}-seen.json"))),
-        Cmd::Send { to, channel, secret } => {
-            let mut bytes = Vec::new();
-            std::io::stdin().read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-            let text = String::from_utf8(bytes).map_err(|_| "текст в stdin должен быть в UTF-8".to_string())?;
-            let text = text.trim_start_matches('\u{feff}');
+        Cmd::Send { to, channel, secret, file } => {
+            let text = read_stdin()?;
             let part = if secret { "secret" } else { "text" };
-            let body = json!({ "author": name, "to": to, "channel": channel, part: text });
+            let file_id = file.map(|path| client.upload(&path)).transpose()?;
+            let body = json!({ "author": name, "to": to, "channel": channel, part: text, "file_id": file_id });
             let sent = client.call("POST", "/api/messages", Some(&body))?;
             println!("отправлено {}", sent["id"].as_str().unwrap_or("?"));
             Ok(())
@@ -121,7 +166,109 @@ fn run(name: &str, cmd: Cmd) -> Result<(), String> {
             println!("{}", res["secret"].as_str().unwrap_or_default());
             Ok(())
         }
+        Cmd::Put { path } => {
+            println!("{}", client.upload(&path)?);
+            Ok(())
+        }
+        Cmd::Get { id, to } => {
+            let http = relay::http();
+            let path = match to {
+                Some(path) => PathBuf::from(path),
+                None => {
+                    let meta = relay::meta(&http, &client.server, &client.key, &id)?;
+                    PathBuf::from(relay::sanitize_name(meta["name"].as_str().unwrap_or(&id)))
+                }
+            };
+            if path.exists() {
+                return Err(format!("{} уже есть, укажи другое имя: get <file_id> <куда>", path.display()));
+            }
+            let size = relay::download(&http, &client.server, &client.key, &id, &path)?;
+            println!("{} ({size} байт)", path.display());
+            Ok(())
+        }
+        Cmd::Job { title, role, file, payload } => {
+            let payload: Value = match payload.as_deref() {
+                None => Value::Null,
+                Some("-") => serde_json::from_str(&read_stdin()?).map_err(|e| format!("payload: {e}"))?,
+                Some(path) => {
+                    let raw = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+                    serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|e| format!("{path}: {e}"))?
+                }
+            };
+            let file_id = file.map(|path| client.upload(&path)).transpose()?;
+            let body = json!({ "title": title, "target_role": role, "payload": payload, "file_id": file_id });
+            let job = client.call("POST", "/api/jobs", Some(&body))?;
+            println!("{}", id_of(&job));
+            let agents = client.call("GET", "/api/agents", None).unwrap_or_default();
+            if !has_worker(&agents, &role) {
+                eprintln!("внимание: сейчас нет машины на связи с ролью «{role}», задание будет ждать");
+            }
+            Ok(())
+        }
+        Cmd::Wait { ids } => wait(&client, ids),
+        Cmd::Jobs => {
+            for job in client.call("GET", "/api/jobs", None)?.as_array().into_iter().flatten() {
+                emit(&job_line(job))?;
+            }
+            Ok(())
+        }
     }
+}
+
+fn read_stdin() -> Result<String, String> {
+    let mut bytes = Vec::new();
+    std::io::stdin().read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    let text = String::from_utf8(bytes).map_err(|_| "текст в stdin должен быть в UTF-8".to_string())?;
+    Ok(text.trim_start_matches('\u{feff}').to_string())
+}
+
+/// Print each job as it finishes; an error at the end if any did not succeed.
+fn wait(client: &Client, mut ids: Vec<String>) -> Result<(), String> {
+    let (mut failed, mut errors) = (0, 0);
+    loop {
+        // One read of the board, however many jobs there are.
+        match client.call("GET", "/api/jobs", None) {
+            Err(e) => {
+                errors += 1;
+                // Long enough to outlive a server update.
+                if errors >= WAIT_ERRORS {
+                    return Err(format!("не получается прочитать доску: {e}"));
+                }
+            }
+            Ok(board) => {
+                errors = 0;
+                let mut left = Vec::new();
+                for id in ids {
+                    let job = board.as_array().into_iter().flatten().find(|j| id_of(j) == id);
+                    match job {
+                        None => {
+                            failed += 1;
+                            emit(&json!({ "id": id, "status": "missing", "error": "такого задания на доске нет" }))?;
+                        }
+                        Some(j) if matches!(j["status"].as_str(), Some("open" | "claimed")) => left.push(id),
+                        Some(j) => {
+                            failed += u32::from(j["status"] != "done");
+                            emit(&job_line(j))?;
+                        }
+                    }
+                }
+                ids = left;
+                if ids.is_empty() {
+                    break;
+                }
+            }
+        }
+        thread::sleep(POLL);
+    }
+    if failed > 0 { Err(format!("не удалось заданий: {failed}")) } else { Ok(()) }
+}
+
+fn job_line(job: &Value) -> Value {
+    pick(job, &["id", "title", "status", "target_role", "file_id", "result"])
+}
+
+fn has_worker(agents: &Value, role: &str) -> bool {
+    agents.as_array().into_iter().flatten().any(|a| a["online"] == true && a["role"] == role)
 }
 
 /// Print every new message addressed to `name`, one JSON object per line.
@@ -185,9 +332,14 @@ fn addressed_to<'a>(messages: &'a Value, name: &str) -> Vec<&'a Value> {
 /// What a watcher needs to know. `from` is verified by the server; `author` is
 /// left out because a bot can write anything there.
 fn event(message: &Value) -> Value {
+    pick(message, &["id", "from", "channel", "text", "secret", "file"])
+}
+
+/// The listed fields that are there and not null.
+fn pick(from: &Value, fields: &[&str]) -> Value {
     let mut out = Map::new();
-    for field in ["id", "from", "channel", "text", "secret"] {
-        if let Some(value) = message.get(field).filter(|v| !v.is_null()) {
+    for &field in fields {
+        if let Some(value) = from.get(field).filter(|v| !v.is_null()) {
             out.insert(field.to_string(), value.clone());
         }
     }
@@ -208,6 +360,11 @@ fn find_data_dir(name: &str) -> Result<PathBuf, String> {
 }
 
 impl Client {
+    fn upload(&self, path: &str) -> Result<String, String> {
+        let sent = relay::upload(&relay::http(), &self.server, &self.key, Path::new(path))?;
+        sent["file_id"].as_str().map(String::from).ok_or_else(|| "в ответе нет file_id".to_string())
+    }
+
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
         let req = self.http.request(method, &format!("{}{path}", self.server)).set("X-Api-Key", &self.key);
         let res = match body {
@@ -236,19 +393,31 @@ mod tests {
     #[test]
     fn commands_are_parsed() {
         assert_eq!(parse("--as server watch"), Ok(("server".into(), Cmd::Watch)));
-        let send = Cmd::Send { to: Some("dell".into()), channel: None, secret: true };
+        let send = Cmd::Send { to: Some("dell".into()), channel: None, secret: true, file: None };
         assert_eq!(parse("--as server send --to dell --secret"), Ok(("server".into(), send)));
         assert_eq!(parse("--as server secret ab-1"), Ok(("server".into(), Cmd::Secret { id: "ab-1".into() })));
+        let job = Cmd::Job { title: "t".into(), role: "r".into(), file: Some("a.zip".into()), payload: None };
+        assert_eq!(parse("--as x job --title t --role r --file a.zip"), Ok(("x".into(), job)));
+        assert_eq!(parse("--as x wait a b"), Ok(("x".into(), Cmd::Wait { ids: vec!["a".into(), "b".into()] })));
+        assert_eq!(parse("--as x get f"), Ok(("x".into(), Cmd::Get { id: "f".into(), to: None })));
     }
 
     #[test]
     fn mistakes_are_refused() {
         // A secret or a flag in the wrong place must not turn into a public message.
         for line in ["watch", "--as server", "--as server send --secret", "--as server send --too dell",
-            "--as server send --to", "--as ../x watch", "--as server watch --to dell", "--as server send hello"]
+            "--as server send --to", "--as ../x watch", "--as server watch --to dell", "--as server send hello",
+            "--as x put a --to dell", "--as x job --title t", "--as x job --role r", "--as x wait", "--as x get"]
         {
             assert!(parse(line).is_err(), "{line}");
         }
+    }
+
+    #[test]
+    fn a_worker_must_be_online_and_have_the_role() {
+        let agents = json!([{ "online": false, "role": "calc" }, { "online": true, "role": "blender" }]);
+        assert!(has_worker(&agents, "blender"));
+        assert!(!has_worker(&agents, "calc"));
     }
 
     #[test]

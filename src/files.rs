@@ -173,14 +173,18 @@ pub async fn chat_upload(
     };
     copy_to_inbox(&state, &meta).await;
     let mut msg = make_message(&username, q.text.as_deref().unwrap_or(""), "web", &channel);
-    msg.file = Some(Attachment {
-        mime: mime_for(&meta.name).to_string(),
-        id: meta.id,
-        name: meta.name,
-        size: meta.size,
-    });
+    msg.file = Some(attach(meta));
     state.record(msg.clone());
     (StatusCode::CREATED, Json(msg)).into_response()
+}
+
+fn attach(meta: agents::FileMeta) -> Attachment {
+    Attachment { mime: mime_for(&meta.name).to_string(), id: meta.id, name: meta.name, size: meta.size }
+}
+
+/// A stored file as a message attachment.
+pub fn attachment(state: &AppState, id: &str) -> Option<Attachment> {
+    state.files.lock().unwrap().iter().find(|f| f.id == id).cloned().map(attach)
 }
 
 /// Put a copy of a shared file into the inbox folder under its own name.

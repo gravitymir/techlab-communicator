@@ -9,6 +9,8 @@
 // These are just the data shapes + a little pure logic; the HTTP handlers and
 // shared state live in main.rs next to the rest of the server.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 /// How long after its last heartbeat an agent is still considered "online",
@@ -41,6 +43,19 @@ pub fn eviction_index(jobs: &[Job]) -> usize {
     jobs.iter()
         .position(|j| j.status == "done" || j.status == "failed")
         .unwrap_or(0)
+}
+
+/// How long an unused relayed file is kept, unless overridden by FILE_TTL_DAYS.
+pub const DEFAULT_FILE_TTL_DAYS: u64 = 14;
+
+/// Files to drop: older than `ttl_ms` and not in use (attached to a message in
+/// the history or needed by an unfinished job).
+pub fn expired_files(files: &[FileMeta], in_use: &HashSet<String>, now_ms: u64, ttl_ms: u64) -> Vec<FileMeta> {
+    files
+        .iter()
+        .filter(|f| now_ms.saturating_sub(f.created_ms) > ttl_ms && !in_use.contains(&f.id))
+        .cloned()
+        .collect()
 }
 
 /// A machine or bot known to the server.
@@ -143,6 +158,15 @@ mod tests {
             created_ms: 0,
             updated_ms,
         }
+    }
+
+    #[test]
+    fn only_old_unused_files_expire() {
+        let file = |id: &str, created_ms| FileMeta { id: id.into(), name: "f".into(), size: 1, created_ms };
+        let files = [file("old", 0), file("old-used", 0), file("new", 900)];
+        let in_use = HashSet::from(["old-used".to_string()]);
+        let gone: Vec<String> = expired_files(&files, &in_use, 1000, 500).into_iter().map(|f| f.id).collect();
+        assert_eq!(gone, ["old"]);
     }
 
     #[test]

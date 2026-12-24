@@ -1,6 +1,6 @@
 //! Shared server state, persistence and small helpers used by every route module.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -300,6 +300,37 @@ impl AppState {
         if let Ok(json) = serde_json::to_string(&*files) {
             persist(&self.files_meta_path(), &json);
         }
+    }
+
+    /// Delete relayed files nobody needs any more, see `agents::expired_files`.
+    pub fn sweep_files(&self, ttl_ms: u64) {
+        let mut in_use: HashSet<String> =
+            self.history.lock().unwrap().iter().filter_map(|m| m.file.as_ref()).map(|f| f.id.clone()).collect();
+        in_use.extend(
+            self.jobs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|j| j.status == "open" || j.status == "claimed")
+                .filter_map(|j| j.file_id.clone()),
+        );
+        let mut gone = agents::expired_files(&self.files.lock().unwrap(), &in_use, now_ms(), ttl_ms);
+        // Forget a file only once it is off the disk; a file being downloaded
+        // right now may be locked and gets another try next time.
+        gone.retain(|f| match std::fs::remove_file(self.files_dir().join(&f.id)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                eprintln!("warn: could not delete file {}: {e}", f.id);
+                false
+            }
+            _ => true,
+        });
+        if gone.is_empty() {
+            return;
+        }
+        self.files.lock().unwrap().retain(|f| !gone.iter().any(|g| g.id == f.id));
+        self.save_files();
+        let bytes: u64 = gone.iter().map(|f| f.size).sum();
+        println!("removed {} old file(s), {:.1} MB", gone.len(), bytes as f64 / 1e6);
     }
 
     /// Find a user by name (case-insensitive).

@@ -5,7 +5,8 @@
 //!   2. polls the job board for open jobs matching its role,
 //!   3. claims one at a time, optionally downloads the job's input file,
 //!   4. runs a command you give it (ON_JOB) for each job,
-//!   5. reports the job done/failed with the command's exit code.
+//!   5. reports the job done/failed with the exit code, the end of the command's
+//!      output and the files it left in JOB_RESULT_DIR.
 //!
 //! Everything is configured through environment variables, so no flags to learn:
 //!
@@ -22,10 +23,13 @@
 //!
 //! The command sees the job through env vars: JOB_ID, JOB_TITLE, JOB_PAYLOAD (JSON),
 //! JOB_FROM_ADDRESS (the poster's direct address — use it to pull big files
-//! yourself via scp/ssh), JOB_FILE_ID, and JOB_FILE_PATH if a file was downloaded.
+//! yourself via scp/ssh), JOB_FILE_ID, JOB_RESULT_DIR (put the report files
+//! there, they are sent back) and JOB_FILE_PATH if a file was downloaded.
 
-use std::path::PathBuf;
-use std::process::Command;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -33,6 +37,15 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
+
+#[path = "../relay.rs"]
+mod relay;
+use relay::enc;
+
+const LOG_NAME: &str = "job.log";
+const RESULT_NAME: &str = "result";
+/// How much of the log travels inside the job result itself.
+const LOG_TAIL: u64 = 4000;
 
 const USAGE: &str = "\
 techlab-agent — worker client for the coordination server
@@ -196,33 +209,113 @@ fn next_claimed(http: &ureq::Agent, cfg: &Config, id: &str) -> Option<Job> {
     None
 }
 
-/// Download the input file (if any), run ON_JOB, report the outcome.
+/// Download the input file (if any), run ON_JOB, send back its report and log.
 fn run_job(http: &ureq::Agent, cfg: &Config, id: &str, job: &Job, cmd: &str) {
     println!("▶ взял задачу {} \"{}\" (от {})", short(&job.id), job.title,
         if job.from_address.is_empty() { "—" } else { &job.from_address });
 
-    let mut file_path: Option<PathBuf> = None;
-    if let (Some(file_id), Some(dir)) = (&job.file_id, &cfg.download_dir) {
-        match download_file(http, cfg, file_id, dir) {
-            Ok(p) => {
-                println!("  ↓ входной файл: {}", p.display());
-                file_path = Some(p);
-            }
-            Err(e) => eprintln!("  не удалось скачать файл {}: {e}", short(file_id)),
-        }
-    }
-
-    let (ok, code) = run_command(cmd, job, file_path.as_deref());
-    let status = if ok { "done" } else { "failed" };
-    let result = json!({ "exit_code": code, "agent": cfg.name, "by": "techlab-agent" });
-    match job_done(http, cfg, id, &job.id, status, &result) {
-        Ok(()) => println!("■ задача {} → {status} (код {code})", short(&job.id)),
+    let outcome = attempt(cfg, job, cmd);
+    let status = if outcome["error"].is_null() && outcome["exit_code"] == 0 { "done" } else { "failed" };
+    match job_done(http, cfg, id, &job.id, status, &outcome) {
+        Ok(()) => println!("■ задача {} → {status} (код {})", short(&job.id), outcome["exit_code"]),
         Err(e) => eprintln!("не удалось закрыть задачу {}: {e}", short(&job.id)),
     }
 }
 
+/// The job's `result`: `{agent, by, exit_code, log, files, error?}`. `log` is the
+/// end of the command's output; `files` are what it left in JOB_RESULT_DIR.
+fn attempt(cfg: &Config, job: &Job, cmd: &str) -> Value {
+    let mut out = json!({ "agent": cfg.name, "by": "techlab-agent", "exit_code": null });
+    let relay = relay::http();
+    let steps = || -> Result<(i32, PathBuf), String> {
+        let work = work_dir(&job.id)?;
+        let mut input = None;
+        if let (Some(file_id), Some(dir)) = (&job.file_id, &cfg.download_dir) {
+            // Running without its input would only produce a confusing failure.
+            let path = fetch_input(&relay, cfg, file_id, dir).map_err(|e| format!("входной файл: {e}"))?;
+            println!("  ↓ входной файл: {}", path.display());
+            input = Some(path);
+        }
+        println!("  журнал: {}", work.join(LOG_NAME).display());
+        let code = run_command(cmd, job, input.as_deref(), &work)?;
+        Ok((code, work))
+    };
+    match steps() {
+        Err(e) => out["error"] = json!(e),
+        Ok((code, work)) => {
+            out["exit_code"] = json!(code);
+            let (tail, whole) = log_tail(&work.join(LOG_NAME));
+            out["log"] = json!(tail);
+            match send_files(&relay, cfg, &work, !whole) {
+                Ok(files) => {
+                    out["files"] = json!(files);
+                    // Everything is on the server now. A process the command left
+                    // behind may still hold the log, so this is best effort.
+                    let _ = std::fs::remove_dir_all(&work);
+                }
+                Err(e) => out["error"] = json!(format!("отчёт не отправлен: {e}; он остался в {}", work.display())),
+            }
+        }
+    }
+    if let Some(e) = out["error"].as_str() {
+        eprintln!("  {e}");
+    }
+    out
+}
+
+/// A fresh folder for one job: its log and, in `result`, what it hands back.
+fn work_dir(job_id: &str) -> Result<PathBuf, String> {
+    // The id becomes a path that gets deleted, so accept nothing but an id.
+    if job_id.is_empty() || !job_id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(format!("плохой id задания: {job_id}"));
+    }
+    let dir = std::env::temp_dir().join("techlab-agent").join(job_id);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    std::fs::create_dir_all(dir.join(RESULT_NAME)).map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+fn fetch_input(relay: &ureq::Agent, cfg: &Config, file_id: &str, dir: &Path) -> Result<PathBuf, String> {
+    let meta = relay::meta(relay, &cfg.server, &cfg.key, file_id)?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = dir.join(relay::sanitize_name(meta["name"].as_str().unwrap_or(file_id)));
+    relay::download(relay, &cfg.server, &cfg.key, file_id, &path)?;
+    Ok(path)
+}
+
+/// Upload the files from the result folder (not its subfolders), plus the log
+/// when its end alone doesn't tell everything.
+fn send_files(relay: &ureq::Agent, cfg: &Config, work: &Path, with_log: bool) -> Result<Vec<Value>, String> {
+    let entries = std::fs::read_dir(work.join(RESULT_NAME)).map_err(|e| e.to_string())?;
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    paths.sort();
+    if with_log {
+        paths.push(work.join(LOG_NAME));
+    }
+    paths.iter().map(|p| relay::upload(relay, &cfg.server, &cfg.key, p)).collect()
+}
+
+/// The last LOG_TAIL bytes of the log, and whether that is all of it.
+fn log_tail(path: &Path) -> (String, bool) {
+    let read = || -> std::io::Result<(String, bool)> {
+        let mut file = File::open(path)?;
+        let len = file.metadata()?.len();
+        file.seek(SeekFrom::Start(len.saturating_sub(LOG_TAIL)))?;
+        let mut bytes = Vec::new();
+        file.take(LOG_TAIL).read_to_end(&mut bytes)?;
+        Ok((String::from_utf8_lossy(&bytes).trim_start_matches('\u{fffd}').to_string(), len <= LOG_TAIL))
+    };
+    read().unwrap_or_else(|e| (format!("журнал не прочитан: {e}"), true))
+}
+
 /// Run ON_JOB through the platform shell with the job exposed via env vars.
-fn run_command(cmd: &str, job: &Job, file_path: Option<&std::path::Path>) -> (bool, i32) {
+/// Its output goes to a file, not a pipe: a program it leaves running in the
+/// background would keep a pipe open and hang the agent.
+fn run_command(cmd: &str, job: &Job, input: Option<&Path>, work: &Path) -> Result<i32, String> {
+    let log = File::create(work.join(LOG_NAME)).map_err(|e| e.to_string())?;
+    let log_too = log.try_clone().map_err(|e| e.to_string())?;
     let mut c = if cfg!(windows) {
         let mut c = Command::new("cmd");
         c.arg("/C").arg(cmd);
@@ -232,21 +325,20 @@ fn run_command(cmd: &str, job: &Job, file_path: Option<&std::path::Path>) -> (bo
         c.arg("-c").arg(cmd);
         c
     };
-    c.env("JOB_ID", &job.id)
+    c.stdin(Stdio::null())
+        .stdout(log)
+        .stderr(log_too)
+        .env("JOB_ID", &job.id)
         .env("JOB_TITLE", &job.title)
         .env("JOB_PAYLOAD", job.payload.to_string())
         .env("JOB_FROM_ADDRESS", &job.from_address)
-        .env("JOB_FILE_ID", job.file_id.clone().unwrap_or_default());
-    if let Some(p) = file_path {
+        .env("JOB_FILE_ID", job.file_id.clone().unwrap_or_default())
+        .env("JOB_RESULT_DIR", work.join(RESULT_NAME));
+    if let Some(p) = input {
         c.env("JOB_FILE_PATH", p);
     }
-    match c.status() {
-        Ok(s) => (s.success(), s.code().unwrap_or(-1)),
-        Err(e) => {
-            eprintln!("  не удалось запустить команду: {e}");
-            (false, -1)
-        }
-    }
+    let status = c.status().map_err(|e| format!("команда не запустилась: {e}"))?;
+    Ok(status.code().unwrap_or(-1))
 }
 
 // ---------- server calls ----------
@@ -306,27 +398,6 @@ fn job_done(
     let url = format!("{}/api/jobs/{}/done", cfg.server, job_id);
     let body = json!({ "agent_id": id, "status": status, "result": result });
     post(http, &url, &cfg.key, &body).map(|_| ()).map_err(|(_, m)| m)
-}
-
-fn download_file(http: &ureq::Agent, cfg: &Config, file_id: &str, dir: &PathBuf) -> Result<PathBuf, String> {
-    let name = get(http, &format!("{}/api/files/{}/meta", cfg.server, file_id), &cfg.key)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(|x| x.to_string()))
-        .unwrap_or_else(|| file_id.to_string());
-
-    let resp = http
-        .get(&format!("{}/api/files/{}", cfg.server, file_id))
-        .set("X-Api-Key", &cfg.key)
-        .call()
-        .map_err(|e| e.to_string())?;
-
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let path = dir.join(sanitize_name(&name));
-    let mut reader = resp.into_reader();
-    let mut file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
-    std::io::copy(&mut reader, &mut file).map_err(|e| e.to_string())?;
-    Ok(path)
 }
 
 // ---------- tiny HTTP helpers (ureq) ----------
@@ -413,29 +484,25 @@ fn short(id: &str) -> &str {
     &id[..id.len().min(8)]
 }
 
-/// Minimal percent-encoding for a query value (roles are usually plain words).
-fn enc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_dir_takes_only_ids() {
+        for bad in ["", "..", "a/b", "a\\b", "C:"] {
+            assert!(work_dir(bad).is_err(), "{bad}");
         }
     }
-    out
-}
 
-/// Keep a downloaded file to a safe base name (no path parts, no illegal chars).
-fn sanitize_name(name: &str) -> String {
-    let base = name.rsplit(['/', '\\']).next().unwrap_or(name).trim();
-    let s: String = base
-        .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
-        .collect();
-    if s.is_empty() {
-        "file".to_string()
-    } else {
-        s
+    #[test]
+    fn long_logs_are_cut_from_the_start() {
+        let path = std::env::temp_dir().join(format!("techlab-agent-test-{}.log", std::process::id()));
+        std::fs::write(&path, "короткий").unwrap();
+        assert_eq!(log_tail(&path), ("короткий".to_string(), true));
+        std::fs::write(&path, format!("{}конец", "я".repeat(3000))).unwrap();
+        let (tail, whole) = log_tail(&path);
+        assert!(!whole && tail.ends_with("конец") && !tail.contains('\u{fffd}'));
+        std::fs::remove_file(&path).unwrap();
     }
 }

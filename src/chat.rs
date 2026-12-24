@@ -34,6 +34,9 @@ pub struct IncomingMessage {
     /// Channel to post in (created on first use); default channel if absent.
     #[serde(default)]
     channel: Option<String>,
+    /// A file uploaded earlier through `/api/files`, shown as an attachment.
+    #[serde(default)]
+    file_id: Option<String>,
 }
 
 /// What a logged-in browser sends over the WebSocket. The author is NOT taken
@@ -120,7 +123,15 @@ pub async fn post_message(
             None => return json_error(StatusCode::NOT_FOUND, "нет такого адресата, список: GET /api/recipients"),
         },
     };
+    let file = match body.file_id.as_deref() {
+        None => None,
+        Some(id) => match crate::files::attachment(&state, id) {
+            Some(file) => Some(file),
+            None => return json_error(StatusCode::NOT_FOUND, "нет файла с таким file_id"),
+        },
+    };
     let text = match body.text.trim() {
+        "" if file.is_some() && secret.is_none() => "",
         "" if secret.is_some() => "Одноразовое сообщение",
         "" => return json_error(StatusCode::BAD_REQUEST, "text is empty"),
         text => text,
@@ -133,6 +144,7 @@ pub async fn post_message(
         Some(name) => make_message(name, text, "web", &channel),
         None => make_message(&body.author, text, "api", &channel),
     };
+    msg.file = file;
     if to.is_some() {
         msg.from = viewer_name(&state, &headers);
         msg.to = to;

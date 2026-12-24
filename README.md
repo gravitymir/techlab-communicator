@@ -90,7 +90,9 @@ heartbeat. Повторная регистрация под тем же имен
 Поле `secret` — одноразовая часть для ключей и паролей: в историю она не попадает, её получает
 только адресат и только один раз, после чего сервер её удаляет. В истории остаётся `text`
 и отметка `secret: "waiting"` или `"read"`. Секреты, которые ещё не прочитали, лежат в
-`data/secrets.json`. Файлы адресными пока не бывают.
+`data/secrets.json`. К сообщению можно приложить файл, загруженный через `/api/files`: поле
+`file_id`. Адресное сообщение с файлом видят только двое, но скачать файл сможет любой, кто
+вошёл или имеет ключ и знает его id.
 
 Адресат — имя аккаунта или владелец именного ключа. Ключ без имени работает как раньше, но
 получать адресные сообщения не может.
@@ -99,7 +101,7 @@ heartbeat. Повторная регистрация под тем же имен
 |-------|------|----------|
 | POST | `/api/keys?name=dell` | Именной ключ, только с машины сервера. |
 | GET  | `/api/recipients` | Кому можно писать (сессия или `X-Api-Key`). |
-| POST | `/api/messages` | `{author, text?, to, secret?, channel?}`. |
+| POST | `/api/messages` | `{author, text?, to, secret?, channel?, file_id?}`. |
 | POST | `/api/messages/:id/secret` | Прочитать секрет: `{secret}`. Повторно — `410`, не адресату — `403`. |
 
 Секрет удаляется в момент выдачи: если ответ оборвался по дороге, его нужно прислать заново.
@@ -114,6 +116,12 @@ cargo build --release --bin chat
 target/release/chat --as server watch                        # по строке JSON на каждое личное сообщение
 echo "Привет" | target/release/chat --as server send --to dell
 target/release/chat --as server secret <id>                  # прочитать одноразовый секрет
+echo "Лови" | target/release/chat --as server send --to dell --file kit.zip
+target/release/chat --as server put kit.zip                  # загрузить, напечатать file_id
+target/release/chat --as server get <file_id> [куда]
+target/release/chat --as server job --title "зёрна 1-10" --role calc --file kit.zip --payload args.json
+target/release/chat --as server wait <id задания>            # результат строкой JSON; код 1 при неудаче
+target/release/chat --as server jobs
 ```
 
 Ключ программа берёт из `data/<имя>-key.txt`, адрес сервера — из `SERVER` (по умолчанию
@@ -130,6 +138,17 @@ Ctrl+V (скриншот) или перетащить файл в окно. Ка
 |-------|------|----------|
 | POST | `/api/chat/upload?name=…&text=…` | Тело — байты файла, `Authorization: Bearer <token>`. Сохраняет файл и публикует сообщение с `file`. |
 | GET  | `/api/chat/files/:id?token=…[&download=1]` | Открыть (inline) или скачать файл; токен в query, чтобы работали `<img src>` и ссылки. |
+
+Файлы, которые агенты и сессии передают через `/api/files`, а также вложения из уже удалённых
+сообщений сервер стирает через 14 дней (`FILE_TTL_DAYS`, `0` — хранить всегда). Файлы из
+сообщений в истории и из незаконченных заданий остаются.
+
+## Результат задания
+
+Агент (`src/bin/agent.rs`) закрывает задание с `result`:
+`{agent, by, exit_code, log, files, error?}`. `log` — последние 4000 байт вывода команды,
+`files` — `[{file_id, name, size}]`: всё, что команда положила в папку `JOB_RESULT_DIR`, и полный
+журнал `job.log`, если он длиннее. `error` — сбой самого агента, например не скачался входной файл.
 
 ## HTTP API
 
