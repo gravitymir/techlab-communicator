@@ -5,6 +5,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::update::{EXIT_UPDATED, Files, LOOP_VAR};
+
 const TASK_NAME: &str = "Techlab Agent";
 const SCRIPT_NAME: &str = "run-agent.cmd";
 
@@ -16,22 +18,8 @@ pub fn install(config: &Path) -> Result<(), String> {
     if config.parent() != Some(dir) {
         return Err(format!("положи {} рядом с программой, в {}", config.display(), dir.display()));
     }
-    let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().to_string();
     stop(&exe)?;
-    let script = format!(
-        "@echo off\r\n\
-         rem Keeps the agent running; restarts it 10 s after any exit.\r\n\
-         rem Started at logon by the \"{TASK_NAME}\" scheduled task (agent install).\r\n\
-         cd /d \"%~dp0\"\r\n\
-         :loop\r\n\
-         echo [%date% %time%] starting>> agent.log\r\n\
-         \"%~dp0{}\" run --config \"%~dp0{}\" >> agent.log 2>&1\r\n\
-         echo [%date% %time%] exited with code %errorlevel%, restarting in 10 s>> agent.log\r\n\
-         ping -n 11 127.0.0.1 > nul\r\n\
-         goto loop\r\n",
-        name(&exe),
-        name(config),
-    );
+    let script = script(&exe, config);
     let cmd = dir.join(SCRIPT_NAME);
     std::fs::write(&cmd, script).map_err(|e| format!("{}: {e}", cmd.display()))?;
     powershell(&format!(
@@ -47,6 +35,48 @@ Start-ScheduledTask -TaskName '{TASK_NAME}'"#,
     ))?;
     println!("автозапуск включён, агент работает; журнал: {}", dir.join("agent.log").display());
     Ok(())
+}
+
+/// `run-agent.cmd`: runs the agent forever. After an update that exits before it
+/// reaches the server (it leaves the .trial file), brings the old program back.
+fn script(exe: &Path, config: &Path) -> String {
+    let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let Files { exe, old, trial, bad } = Files::of(exe);
+    format!(
+        r#"@echo off
+rem Keeps the agent running; restarts it 10 s after any exit.
+rem Started at logon by the "{TASK_NAME}" scheduled task (agent install).
+cd /d "%~dp0"
+set {LOOP_VAR}=1
+:loop
+if not exist "{exe}" if exist "{old}" copy /y "{old}" "{exe}" > nul
+echo [%date% %time%] starting>> agent.log
+"%~dp0{exe}" run --config "%~dp0{config}" >> agent.log 2>&1
+set code=%errorlevel%
+if "%code%"=="{EXIT_UPDATED}" goto updated
+if exist "{trial}" goto rollback
+echo [%date% %time%] exited with code %code%, restarting in 10 s>> agent.log
+:wait
+ping -n 11 127.0.0.1 > nul
+goto loop
+:updated
+echo [%date% %time%] updated, starting the new version>> agent.log
+ping -n 3 127.0.0.1 > nul
+goto loop
+:rollback
+echo [%date% %time%] the new version exited with code %code%, going back to the old one>> agent.log
+move /y "{trial}" "{bad}" > nul
+if exist "{old}" move /y "{old}" "{exe}" > nul
+goto wait
+"#,
+        exe = name(&exe),
+        old = name(&old),
+        trial = name(&trial),
+        bad = name(&bad),
+        config = name(config),
+    )
+    .replace("\r\n", "\n")
+    .replace('\n', "\r\n")
 }
 
 /// Stop the agent with whatever it is running and remove the autostart.
@@ -96,5 +126,22 @@ fn powershell(script: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_can_go_back() {
+        let s = script(Path::new("C:/a b/agent.exe"), Path::new("C:/a b/agent.json"));
+        assert!(s.contains("\"%~dp0agent.exe\" run --config \"%~dp0agent.json\""));
+        assert!(s.contains("move /y \"agent.old.exe\" \"agent.exe\"") && s.contains("==\"75\""));
+        assert_eq!(s.matches('\n').count(), s.matches("\r\n").count());
+        // For trying the script without installing anything.
+        if let Some(path) = std::env::var_os("WRITE_AGENT_SCRIPT") {
+            std::fs::write(path, s).unwrap();
+        }
     }
 }

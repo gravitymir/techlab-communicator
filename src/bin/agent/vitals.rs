@@ -26,7 +26,7 @@ impl Vitals {
         self.sys.refresh_memory();
         let gb = |bytes: u64| (bytes as f64 / 1024f64.powi(3) * 10.0).round() / 10.0;
         json!({
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": crate::update::version(),
             "activity": activity,
             "cpu": (f64::from(self.sys.global_cpu_usage()) * 10.0).round() / 10.0,
             "ram_used_gb": gb(self.sys.used_memory()),

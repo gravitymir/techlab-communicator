@@ -728,6 +728,7 @@
             if (g.mem_total_mb) card.appendChild(meter("видеопам.", g.mem_used_mb / g.mem_total_mb, `${(g.mem_used_mb / 1024).toFixed(1)} / ${(g.mem_total_mb / 1024).toFixed(1)} ГБ`));
           }
           if (typeof m.disk_free_gb === "number") card.appendChild(line("свободно на диске", m.disk_free_gb + " ГБ"));
+          if (m.version) card.appendChild(line("версия агента", m.version));
         }
 
         if (a.online) {

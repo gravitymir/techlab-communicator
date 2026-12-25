@@ -38,6 +38,7 @@ mod kinds;
 #[path = "../../relay.rs"]
 mod relay;
 mod service;
+mod update;
 mod vitals;
 
 use kinds::{Kind, Kinds, Places};
@@ -70,6 +71,9 @@ struct Settings {
     #[serde(default = "machine_name")]
     name: String,
     kinds: Kinds,
+    /// Build and install new versions of this program (default: don't).
+    #[serde(default)]
+    update: Option<update::Settings>,
 }
 
 /// The parts of a job this program needs.
@@ -91,6 +95,7 @@ struct Agent {
     key: String,
     name: String,
     kinds: Kinds,
+    updater: Mutex<Option<update::Updater>>,
     /// Our id on the server; changes when it forgets us and we register again.
     id: Mutex<String>,
     paused: AtomicBool,
@@ -148,6 +153,7 @@ fn load(path: &Path) -> Result<Agent, String> {
     let settings: Settings =
         serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|e| format!("{}: {e}", path.display()))?;
     kinds::check(&settings.kinds)?;
+    let updater = settings.update.map(|u| update::Updater::new(u, path)).transpose()?;
     let key = read(&path.parent().unwrap_or(Path::new(".")).join(&settings.key_file))?;
     Ok(Agent {
         http: ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).build(),
@@ -155,6 +161,7 @@ fn load(path: &Path) -> Result<Agent, String> {
         key: key.trim_start_matches('\u{feff}').trim().to_string(),
         name: settings.name.trim().to_string(),
         kinds: settings.kinds,
+        updater: Mutex::new(updater),
         id: Mutex::new(String::new()),
         paused: AtomicBool::new(false),
         cancelled: Mutex::new(HashSet::new()),
@@ -174,6 +181,13 @@ fn check(agent: &Agent) -> Result<(), String> {
         }
         println!("{name}: от {}, до {} сразу, не дольше {} мин", kind.from.join(", "), kind.parallel, kind.limit_min);
     }
+    match agent.updater.lock().unwrap().as_ref() {
+        Some(updater) => {
+            updater.check()?;
+            println!("автообновление включено, версия {}", update::version());
+        }
+        None => println!("автообновление выключено, версия {}", update::version()),
+    }
     agent.call("GET", "/api/agents", None).map_err(|e| format!("{}: {e}", agent.server))?;
     println!("сервер {} отвечает, ключ подходит, имя машины: {}", agent.server, agent.name);
     Ok(())
@@ -186,7 +200,13 @@ fn run(agent: Agent) -> Result<(), String> {
         eprintln!("не удалось зарегистрироваться: {e}");
         thread::sleep(HEARTBEAT);
     }
-    println!("на связи: {}, беру {}", agent.name, agent.roles());
+    println!("на связи: {}, беру {}, версия {}", agent.name, agent.roles(), update::version());
+    update::confirm();
+    let mut updater = agent.updater.lock().unwrap().take();
+    if updater.is_some() && std::env::var_os(update::LOOP_VAR).is_none() {
+        println!("автообновление работает только после agent install");
+        updater = None;
+    }
     {
         let agent = agent.clone();
         let mut vitals = vitals::Vitals::new();
@@ -211,6 +231,10 @@ fn run(agent: Agent) -> Result<(), String> {
                 workers.push((kind, worker));
                 continue; // there may be room for another one
             }
+        }
+        // Building takes the whole machine too, so only between jobs.
+        if workers.is_empty() && !agent.paused.load(Ordering::Relaxed) && updater.as_mut().is_some_and(|u| u.due()) {
+            std::process::exit(update::EXIT_UPDATED);
         }
         thread::sleep(POLL);
     }
@@ -352,12 +376,7 @@ impl Agent {
         let mut command = Command::new(&kind.run[0]);
         command.args(args).current_dir(kind.dir.as_deref().unwrap_or(work));
         command.stdin(Stdio::null()).stdout(log).stderr(log_too);
-        #[cfg(windows)]
-        {
-            // Below normal priority: people may be using this machine.
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x0000_4000);
-        }
+        lower_priority(&mut command);
         let mut child = command.spawn().map_err(|e| format!("{} не запустилась: {e}", kind.run[0]))?;
         let limit = Duration::from_secs(kind.limit_min.saturating_mul(60));
         let started = Instant::now();
@@ -434,6 +453,17 @@ impl Agent {
 }
 
 const CANCELLED: &str = "отменено";
+
+/// Below normal priority: people may be using this machine.
+fn lower_priority(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0000_4000);
+    }
+    #[cfg(not(windows))]
+    let _ = command;
+}
 
 /// Stop the command together with everything it started.
 fn kill_tree(child: &mut Child) {
