@@ -729,6 +729,7 @@
           }
           if (typeof m.disk_free_gb === "number") card.appendChild(line("свободно на диске", m.disk_free_gb + " ГБ"));
           if (m.version) card.appendChild(line("версия агента", m.version));
+          for (const [name, v] of Object.entries(m.programs || {})) card.appendChild(line("версия " + name, v));
         }
 
         if (a.online) {

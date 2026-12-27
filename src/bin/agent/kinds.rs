@@ -14,6 +14,10 @@ pub struct Kind {
     /// Program and arguments, no shell. `{name}` is the job's parameter `name`;
     /// `{input}`, `{result}` and `{work}` are the job's input file and folders.
     pub run: Vec<String>,
+    /// Name from `update.programs`: `{app}` in `run` is the folder with the current
+    /// version of that program.
+    #[serde(default)]
+    pub app: Option<String>,
     /// Whose jobs to take: key owners, or "*" for anyone with a key.
     pub from: Vec<String>,
     /// Where to run it (default: the job's own temporary folder).
@@ -55,7 +59,7 @@ pub fn check(kinds: &Kinds) -> Result<(), String> {
         }
         match kind.run.first() {
             None => return bad("пустой run"),
-            Some(program) if program.contains('{') => return bad("программу задание выбирать не может"),
+            Some(program) if program.strip_prefix("{app}/").filter(|_| kind.app.is_some()).unwrap_or(program).contains('{') => return bad("программу задание выбирать не может"),
             _ => {}
         }
         if kind.from.is_empty() {
@@ -69,6 +73,12 @@ pub fn check(kinds: &Kinds) -> Result<(), String> {
 }
 
 impl Kind {
+    /// The same kind of work with `{app}` filled in.
+    pub fn with_app(&self, dir: &Path) -> Kind {
+        let dir = dir.display().to_string();
+        Kind { run: self.run.iter().map(|arg| arg.replace("{app}", &dir)).collect(), ..self.clone() }
+    }
+
     /// `posted_by` is verified by the server and missing for a nameless key.
     pub fn accepts(&self, posted_by: Option<&str>) -> bool {
         self.from.iter().any(|f| f == "*" || posted_by.is_some_and(|p| p.to_lowercase() == f.to_lowercase()))
@@ -155,6 +165,7 @@ mod tests {
     fn args(run: &[&str], payload: Value) -> Result<Vec<String>, String> {
         let kind = Kind {
             run: std::iter::once("prog").chain(run.iter().copied()).map(String::from).collect(),
+            app: None,
             from: vec!["gravicad".into()],
             dir: None,
             limit_min: 1,
@@ -188,8 +199,22 @@ mod tests {
     }
 
     #[test]
+    fn app_is_filled_in_before_the_parameters() {
+        let kinds = |app: &str| -> Kinds {
+            serde_json::from_str(&format!(r#"{{"x":{{"run":["{{app}}/p.exe","{{app}}/q.exe","{{v}}"],{app}"from":["*"]}}}}"#)).unwrap()
+        };
+        assert!(check(&kinds("")).is_err());
+        let kinds = kinds(r#""app":"prog","#);
+        check(&kinds).unwrap();
+        let kind = kinds["x"].with_app(Path::new("D"));
+        assert_eq!(kind.run[0], "D/p.exe");
+        let places = Places { input: None, result: Path::new("R"), work: Path::new("W") };
+        assert_eq!(kind.args(&json!({ "v": "{app}" }), &places).unwrap(), ["D/q.exe", "{app}"]);
+    }
+
+    #[test]
     fn only_listed_posters_are_accepted() {
-        let kind = |from: &str| Kind { run: vec!["p".into()], from: vec![from.into()], dir: None, limit_min: 1, parallel: 1 };
+        let kind = |from: &str| Kind { run: vec!["p".into()], app: None, from: vec![from.into()], dir: None, limit_min: 1, parallel: 1 };
         assert!(kind("GraviCAD").accepts(Some("gravicad")));
         assert!(!kind("gravicad").accepts(Some("dell")));
         assert!(!kind("gravicad").accepts(None));

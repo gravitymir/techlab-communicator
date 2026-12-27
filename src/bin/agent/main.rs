@@ -21,7 +21,7 @@
 //! }
 //! ```
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -35,6 +35,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 mod kinds;
+mod programs;
 #[path = "../../relay.rs"]
 mod relay;
 mod service;
@@ -95,6 +96,8 @@ struct Agent {
     key: String,
     name: String,
     kinds: Kinds,
+    /// Folders of the programs the agent builds itself.
+    programs: BTreeMap<String, PathBuf>,
     updater: Mutex<Option<update::Updater>>,
     /// Our id on the server; changes when it forgets us and we register again.
     id: Mutex<String>,
@@ -181,6 +184,15 @@ fn load(path: &Path) -> Result<Agent, String> {
     let settings: Settings =
         serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|e| format!("{}: {e}", path.display()))?;
     kinds::check(&settings.kinds)?;
+    let mut programs = BTreeMap::new();
+    for name in settings.update.iter().flat_map(|u| u.programs.keys()) {
+        programs.insert(name.clone(), programs::dir(name)?);
+    }
+    for (name, kind) in &settings.kinds {
+        if let Some(app) = kind.app.as_ref().filter(|app| !programs.contains_key(*app)) {
+            return Err(format!("вид «{name}»: в update.programs нет программы {app}"));
+        }
+    }
     let updater = settings.update.map(|u| update::Updater::new(u, path)).transpose()?;
     let key = read(&path.parent().unwrap_or(Path::new(".")).join(&settings.key_file))?;
     Ok(Agent {
@@ -189,6 +201,7 @@ fn load(path: &Path) -> Result<Agent, String> {
         key: key.trim_start_matches('\u{feff}').trim().to_string(),
         name: settings.name.trim().to_string(),
         kinds: settings.kinds,
+        programs,
         updater: Mutex::new(updater),
         id: Mutex::new(String::new()),
         paused: AtomicBool::new(false),
@@ -200,15 +213,26 @@ fn load(path: &Path) -> Result<Agent, String> {
 
 fn check(agent: &Agent) -> Result<(), String> {
     for (name, kind) in &agent.kinds {
+        let built = kind.app.as_ref().map(|app| (app, programs::current(&agent.programs[app])));
+        let kind = match &built {
+            Some((_, Some(version))) => &kind.with_app(&version.dir),
+            _ => kind,
+        };
+        let waiting = matches!(built, Some((_, None)));
         let program = Path::new(&kind.run[0]);
         // A bare name is looked up in PATH when the job starts.
-        if program.components().count() > 1 && !program.is_file() {
+        if !waiting && program.components().count() > 1 && !program.is_file() {
             return Err(format!("вид «{name}»: нет программы {}", program.display()));
         }
         if let Some(dir) = kind.dir.as_ref().filter(|d| !d.is_dir()) {
             return Err(format!("вид «{name}»: нет папки {}", dir.display()));
         }
-        println!("{name}: от {}, до {} сразу, не дольше {} мин", kind.from.join(", "), kind.parallel, kind.limit_min);
+        let version = match &built {
+            Some((app, Some(version))) => format!(", {app} {}", update::short(&version.commit)),
+            Some((app, None)) => format!(", {app} ещё не собрана: соберётся после запуска"),
+            None => String::new(),
+        };
+        println!("{name}: от {}, до {} сразу, не дольше {} мин{version}", kind.from.join(", "), kind.parallel, kind.limit_min);
     }
     match agent.updater.lock().unwrap().as_ref() {
         Some(updater) => {
@@ -262,7 +286,7 @@ fn run(agent: Agent) -> Result<(), String> {
             }
         }
         // Building takes the whole machine too, so only between jobs.
-        if workers.is_empty() && !agent.paused.load(Ordering::Relaxed) && updater.as_mut().is_some_and(|u| u.due()) {
+        if workers.is_empty() && !agent.paused.load(Ordering::Relaxed) && updater.as_mut().is_some_and(|u| u.due(&agent.running)) {
             std::process::exit(update::EXIT_UPDATED);
         }
         thread::sleep(POLL);
@@ -292,7 +316,11 @@ impl Agent {
     fn heartbeat(&self, vitals: &mut vitals::Vitals) {
         let running = self.running.lock().unwrap().join("; ");
         let activity = if running.is_empty() { "свободна" } else { &running };
-        let meta = vitals.sample(&std::env::temp_dir(), activity);
+        let mut meta = vitals.sample(&std::env::temp_dir(), activity);
+        let versions = self.programs.iter().filter_map(|(name, dir)| {
+            programs::current(dir).map(|v| (name.clone(), json!(update::short(&v.commit))))
+        });
+        meta["programs"] = Value::Object(versions.collect());
         match self.call("POST", "/api/agents/heartbeat", Some(&json!({ "agent_id": self.id(), "meta": meta }))) {
             Ok(reply) => {
                 self.paused.store(reply["paused"] == true, Ordering::Relaxed);
@@ -321,7 +349,9 @@ impl Agent {
         };
         for job in board.as_array()? {
             let Some(name) = job["target_role"].as_str().filter(|r| current.map_or(true, |c| c == *r)) else { continue };
-            if !self.kinds.get(name).is_some_and(|k| k.accepts(job["posted_by"].as_str())) {
+            let Some(kind) = self.kinds.get(name).filter(|k| k.accepts(job["posted_by"].as_str())) else { continue };
+            // Its program is still being built for the first time.
+            if kind.app.as_ref().is_some_and(|app| programs::current(&self.programs[app]).is_none()) {
                 continue;
             }
             let path = format!("/api/jobs/{}/claim", relay::enc(job["id"].as_str().unwrap_or_default()));
@@ -358,7 +388,7 @@ impl Agent {
             outcome["error"].as_str().map(|e| format!(", {e}")).unwrap_or_default());
     }
 
-    /// The job's `result`: `{agent, host, exit_code, log, files, error?}`. `log` is
+    /// The job's `result`: `{agent, host, exit_code, log, files, program?, error?}`. `log` is
     /// the end of the output; `files` are what the command left in the result folder.
     fn attempt(&self, kind: &Kind, job: &Job) -> Value {
         let mut out = json!({ "agent": self.name, "host": machine_name(), "exit_code": null });
@@ -370,9 +400,14 @@ impl Agent {
                 return out;
             }
         };
-        match self.execute(&relay, kind, job, &work) {
+        let mut program = None;
+        match self.execute(&relay, kind, job, &work, &mut program) {
             Ok(code) => out["exit_code"] = json!(code),
             Err(e) => out["error"] = json!(e),
+        }
+        // Which version did it: parts of one task may straddle an update.
+        if let Some(program) = program {
+            out["program"] = json!(program);
         }
         // Also after a failure: the log says why, and partial results may be useful.
         let (tail, whole) = log_tail(&work.join(LOG_NAME));
@@ -392,11 +427,26 @@ impl Agent {
         out
     }
 
-    fn execute(&self, relay: &ureq::Agent, kind: &Kind, job: &Job, work: &Path) -> Result<i32, String> {
+    fn execute(
+        &self,
+        relay: &ureq::Agent,
+        kind: &Kind,
+        job: &Job,
+        work: &Path,
+        program: &mut Option<String>,
+    ) -> Result<i32, String> {
         let input = match &job.file_id {
             // Running without its input would only produce a confusing failure.
             Some(id) => Some(self.fetch_input(relay, id, work).map_err(|e| format!("входной файл: {e}"))?),
             None => None,
+        };
+        let kind = &match kind.app.as_ref() {
+            Some(app) => {
+                let version = programs::current(&self.programs[app]).ok_or_else(|| format!("{app} ещё не собрана"))?;
+                *program = Some(format!("{app} {}", update::short(&version.commit)));
+                kind.with_app(&version.dir)
+            }
+            None => kind.clone(),
         };
         let result = work.join(RESULT_NAME);
         let args = kind.args(&job.payload, &Places { input: input.as_deref(), result: &result, work })?;
