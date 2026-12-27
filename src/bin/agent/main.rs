@@ -99,10 +99,38 @@ struct Agent {
     /// Our id on the server; changes when it forgets us and we register again.
     id: Mutex<String>,
     paused: AtomicBool,
+    link: Mutex<Link>,
     /// Our jobs that were called off.
     cancelled: Mutex<HashSet<String>>,
     /// Titles of the jobs running now.
     running: Mutex<Vec<String>>,
+}
+
+/// Whether the server can be reached. An outage gets one line in the log when it
+/// starts and one when it ends: repeating the error until it stops leaves a log
+/// that looks like a hung agent once the connection is back.
+#[derive(Default)]
+struct Link {
+    lost: Option<Instant>,
+}
+
+impl Link {
+    /// Note how a request went; returns the line to log if that changed anything.
+    fn note(&mut self, error: Option<&str>, now: Instant) -> Option<String> {
+        match (error, self.lost) {
+            (Some(e), None) => {
+                self.lost = Some(now);
+                Some(format!("нет связи с сервером, пробую дальше: {e}"))
+            }
+            (None, Some(since)) => {
+                self.lost = None;
+                let secs = now.saturating_duration_since(since).as_secs();
+                let time = if secs < 60 { format!("{secs} с") } else { format!("{} мин", secs / 60) };
+                Some(format!("связь восстановлена, не было {time}"))
+            }
+            _ => None,
+        }
+    }
 }
 
 enum Failure {
@@ -164,6 +192,7 @@ fn load(path: &Path) -> Result<Agent, String> {
         updater: Mutex::new(updater),
         id: Mutex::new(String::new()),
         paused: AtomicBool::new(false),
+        link: Mutex::new(Link::default()),
         cancelled: Mutex::new(HashSet::new()),
         running: Mutex::new(Vec::new()),
     })
@@ -275,6 +304,7 @@ impl Agent {
                 Ok(()) => println!("сервер перезапускался, зарегистрировался заново"),
                 Err(e) => eprintln!("повторная регистрация: {e}"),
             },
+            Err(Failure::Net(_)) => {} // logged by `call`
             Err(e) => eprintln!("heartbeat: {e}"),
         }
     }
@@ -283,6 +313,7 @@ impl Agent {
     fn claim_next(&self, current: Option<&str>) -> Option<(String, Job)> {
         let board = match self.call("GET", "/api/jobs?status=open", None) {
             Ok(board) => board,
+            Err(Failure::Net(_)) => return None, // logged by `call`
             Err(e) => {
                 eprintln!("доска не читается: {e}");
                 return None;
@@ -444,11 +475,22 @@ impl Agent {
             Some(body) => req.set("Content-Type", "application/json").send_string(&body.to_string()),
             None => req.call(),
         };
-        match res {
+        let done = match res {
             Ok(r) => serde_json::from_reader(r.into_reader()).map_err(|e| Failure::Net(e.to_string())),
             Err(ureq::Error::Status(code, r)) => Err(Failure::Status(code, r.into_string().unwrap_or_default())),
             Err(e) => Err(Failure::Net(e.to_string())),
+        };
+        // Before the first registration `run` and `check` report errors themselves.
+        if !self.id().is_empty() {
+            let error = match &done {
+                Err(Failure::Net(e)) => Some(e.as_str()),
+                _ => None,
+            };
+            if let Some(line) = self.link.lock().unwrap().note(error, Instant::now()) {
+                println!("{line}");
+            }
         }
+        done
     }
 }
 
@@ -524,6 +566,19 @@ mod tests {
         for bad in ["", "..", "a/b", "a\\b", "C:"] {
             assert!(work_dir(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn an_outage_is_logged_once_and_so_is_its_end() {
+        let (mut link, start) = (Link::default(), Instant::now());
+        let after = |secs| start + Duration::from_secs(secs);
+        assert_eq!(link.note(None, start), None);
+        assert!(link.note(Some("timeout"), start).unwrap().ends_with("timeout"));
+        assert_eq!(link.note(Some("timeout"), after(5)), None);
+        assert_eq!(link.note(None, after(185)).unwrap(), "связь восстановлена, не было 3 мин");
+        assert_eq!(link.note(None, after(190)), None);
+        link.note(Some("timeout"), after(200));
+        assert_eq!(link.note(None, after(210)).unwrap(), "связь восстановлена, не было 10 с");
     }
 
     #[test]
