@@ -52,7 +52,7 @@ const POLL: Duration = Duration::from_secs(2);
 const FAILURES_TO_REPORT: u32 = 5;
 /// Failed polls in a row before `wait` gives up: about five minutes.
 const WAIT_ERRORS: u32 = 150;
-/// The board remembers 500 jobs; one split must not push the others out.
+/// A typo in --split or --by must not flood the board.
 const MAX_PARTS: u32 = 200;
 
 #[derive(Debug, PartialEq)]

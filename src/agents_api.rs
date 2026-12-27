@@ -273,13 +273,11 @@ pub async fn job_post(
         updated_ms: now,
     };
 
-    {
-        let mut jobs = state.jobs.lock().unwrap();
-        jobs.push(job.clone());
-        while jobs.len() > agents::JOB_LIMIT {
-            let evict = agents::eviction_index(&jobs);
-            jobs.remove(evict);
-        }
+    if !agents::post(&mut state.jobs.lock().unwrap(), job.clone()) {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            &format!("на доске уже {} незаконченных заданий: дождись их или отмени лишние", agents::UNFINISHED_LIMIT),
+        );
     }
     state.save_jobs();
     (StatusCode::CREATED, Json(job)).into_response()

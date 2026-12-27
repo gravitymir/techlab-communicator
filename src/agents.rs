@@ -17,8 +17,12 @@ use serde::{Deserialize, Serialize};
 /// unless overridden by the AGENT_TTL_SECS environment variable.
 pub const DEFAULT_AGENT_TTL_SECS: u64 = 30;
 
-/// Cap on remembered jobs so the board can't grow without bound.
-pub const JOB_LIMIT: usize = 500;
+/// How many finished jobs the board remembers; the oldest are forgotten first.
+pub const FINISHED_LIMIT: usize = 2000;
+
+/// How many jobs may wait or run at once. Past this the board refuses new ones:
+/// it never forgets work that isn't done.
+pub const UNFINISHED_LIMIT: usize = 5000;
 
 /// How long a claimed job survives without a heartbeat from its claimer before
 /// it goes back on the board, unless overridden by JOB_LEASE_SECS.
@@ -65,12 +69,20 @@ pub fn finish(job: &mut Job, status: &str, result: serde_json::Value, now_ms: u6
     }
 }
 
-/// Index of the job to evict when the board is full: the oldest finished job,
-/// or the oldest job at all if nothing is finished.
-pub fn eviction_index(jobs: &[Job]) -> usize {
-    jobs.iter()
-        .position(|j| !is_unfinished(j))
-        .unwrap_or(0)
+/// Put a job on the board. False: too much unfinished work there already.
+pub fn post(jobs: &mut Vec<Job>, job: Job) -> bool {
+    let finished = jobs.iter().filter(|j| !is_unfinished(j)).count();
+    if jobs.len() - finished >= UNFINISHED_LIMIT {
+        return false;
+    }
+    let mut extra = finished.saturating_sub(FINISHED_LIMIT);
+    jobs.retain(|j| {
+        let forget = extra > 0 && !is_unfinished(j);
+        extra -= usize::from(forget);
+        !forget
+    });
+    jobs.push(job);
+    true
 }
 
 /// How long an unused relayed file is kept, unless overridden by FILE_TTL_DAYS.
@@ -246,11 +258,24 @@ mod tests {
     }
 
     #[test]
-    fn eviction_prefers_finished_jobs() {
-        let jobs = vec![job("open", 0), job("claimed", 0), job("done", 0), job("failed", 0)];
-        assert_eq!(eviction_index(&jobs), 2);
-        let busy = vec![job("open", 0), job("claimed", 0)];
-        assert_eq!(eviction_index(&busy), 0);
+    fn a_full_board_forgets_only_finished_jobs() {
+        // The night this was written for: one long series must not push itself out.
+        let mut jobs = vec![job("claimed", 0), job("done", 1), job("failed", 2)];
+        for _ in 0..FINISHED_LIMIT {
+            jobs.push(job("done", 3));
+        }
+        assert!(post(&mut jobs, job("open", 4)));
+        // The two oldest finished ones are gone, the running one is not.
+        assert_eq!(jobs.len(), FINISHED_LIMIT + 2);
+        assert_eq!((jobs[0].status.as_str(), jobs[1].updated_ms), ("claimed", 3));
+        assert_eq!(jobs.last().unwrap().status, "open");
+
+        let mut busy: Vec<Job> = (0..UNFINISHED_LIMIT).map(|_| job("open", 0)).collect();
+        assert!(!post(&mut busy, job("open", 1)));
+        assert_eq!(busy.len(), UNFINISHED_LIMIT);
+        busy[7].status = "done".into();
+        assert!(post(&mut busy, job("open", 1)));
+        assert_eq!(busy.len(), UNFINISHED_LIMIT + 1);
     }
 
     #[test]
