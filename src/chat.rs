@@ -286,8 +286,10 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, username: St
 
     // 1. Replay recent history of every channel to the newcomer; the client
     //    sorts messages into channels itself.
+    //    A person also gets what bots write to each other, to read along; the
+    //    text of read-once secrets is never part of a message.
     let history = state.history.lock().unwrap().clone();
-    for msg in history.into_iter().filter(|m| m.visible_to(Some(&username))) {
+    for msg in history.into_iter().filter(|m| m.visible_to(Some(&username)) || state.between_bots(m)) {
         if let Ok(text) = serde_json::to_string(&msg) {
             if sender.send(Message::Text(text)).await.is_err() {
                 return;
@@ -298,11 +300,12 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<AppState>, username: St
     // 2. Forward new messages and presence changes to this client.
     let mut rx = state.tx.subscribe();
     let viewer = username.clone();
+    let send_state = state.clone();
     let mut send_task = tokio::spawn(async move {
         loop {
             let text = tokio::select! {
                 msg = rx.recv() => match msg {
-                    Ok(msg) if !msg.visible_to(Some(&viewer)) => continue,
+                    Ok(msg) if !msg.visible_to(Some(&viewer)) && !send_state.between_bots(&msg) => continue,
                     Ok(msg) => match serde_json::to_string(&msg) {
                         Ok(text) => text,
                         Err(_) => continue,

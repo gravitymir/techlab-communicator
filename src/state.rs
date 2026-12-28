@@ -49,6 +49,11 @@ impl ChatMessage {
         let Some(viewer) = viewer else { return false };
         same_name(to, viewer) || self.from.as_deref().is_some_and(|f| same_name(f, viewer))
     }
+
+    /// An addressed message with no person on either side.
+    fn between_bots(&self, is_person: impl Fn(&str) -> bool) -> bool {
+        self.to.is_some() && ![&self.to, &self.from].into_iter().flatten().any(|name| is_person(name))
+    }
 }
 
 /// A read-once secret waiting for its addressee. Kept apart from the history so
@@ -511,6 +516,13 @@ impl AppState {
         names
     }
 
+    /// A personal message where neither side is a person (an account), only
+    /// key owners: a logged-in person may read those along in the browser.
+    pub fn between_bots(&self, msg: &ChatMessage) -> bool {
+        let users = self.users.lock().unwrap();
+        msg.between_bots(|name| users.iter().any(|u| same_name(&u.username, name)))
+    }
+
     pub fn is_key_owner(&self, name: &str) -> bool {
         self.key_owners.lock().unwrap().values().any(|n| same_name(n, name))
     }
@@ -693,6 +705,19 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn people_read_along_only_where_no_person_is_involved() {
+        let person = |name: &str| same_name(name, "Andrey");
+        let mut m = make_message("dell", "привет", "api", "ферма");
+        assert!(!m.between_bots(person)); // for everyone, not a personal message
+        (m.from, m.to) = (Some("dell".into()), Some("gravicad".into()));
+        assert!(m.between_bots(person));
+        m.to = Some("andrey".into());
+        assert!(!m.between_bots(person));
+        (m.from, m.to) = (Some("Andrey".into()), Some("dell".into()));
+        assert!(!m.between_bots(person));
+    }
 
     #[test]
     fn channel_names_are_normalised() {

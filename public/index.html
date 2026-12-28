@@ -332,6 +332,10 @@
 
     // ---------- channels ----------
     const DEFAULT_CHANNEL = "общий";
+    // Not a real channel (those can't have spaces): personal messages between
+    // bots, which a person can only read.
+    const WATCH = "переписка ботов";
+    const isMe = (name) => !!name && !!username && name.toLowerCase() === username.toLowerCase();
     const channelsEl = document.getElementById("channels");
     const farmEl = document.getElementById("farm");
     const footerEl = document.querySelector("footer");
@@ -349,10 +353,10 @@
 
     function renderChannels() {
       channelsEl.innerHTML = "";
-      for (const name of channels) {
+      for (const name of [...channels, WATCH]) {
         const b = document.createElement("button");
         b.className = "chan" + (view === "chat" && name === current ? " active" : "");
-        b.textContent = "# " + name;
+        b.textContent = (name === WATCH ? "👁 " : "# ") + name;
         if (unread[name]) {
           const badge = document.createElement("span");
           badge.className = "badge";
@@ -393,7 +397,7 @@
       const chat = view === "chat";
       messagesEl.style.display = chat ? "flex" : "none";
       uploadsEl.style.display = chat ? "flex" : "none";
-      footerEl.style.display = chat ? "flex" : "none";
+      footerEl.style.display = chat && current !== WATCH ? "flex" : "none";
       farmEl.style.display = chat ? "none" : "block";
       textEl.placeholder = "Сообщение в #" + current + "…";
       if (chat) {
@@ -412,7 +416,7 @@
         const res = await fetch("/api/channels", { headers: authHeader() });
         if (res.ok) for (const name of await res.json()) addChannel(name);
       } catch (_) {}
-      if (!channels.includes(current)) current = DEFAULT_CHANNEL;
+      if (current !== WATCH && !channels.includes(current)) current = DEFAULT_CHANNEL;
       renderChannels();
     }
 
@@ -524,9 +528,9 @@
     function addMessage(m) {
       if (seen.has(m.id)) return updateMessage(m);
       seen.add(m.id);
-      m.channel = m.channel || DEFAULT_CHANNEL;
+      m.channel = m.to && !isMe(m.to) && !isMe(m.from) ? WATCH : m.channel || DEFAULT_CHANNEL;
       store.push(m);
-      if (!channels.includes(m.channel)) { addChannel(m.channel); renderChannels(); }
+      if (m.channel !== WATCH && !channels.includes(m.channel)) { addChannel(m.channel); renderChannels(); }
       if (view === "chat" && m.channel === current) {
         messagesEl.appendChild(renderMessage(m));
         messagesEl.scrollTop = messagesEl.scrollHeight;
@@ -948,6 +952,7 @@
     }
 
     function uploadFiles(files) {
+      if (current === WATCH) return notice("здесь можно только читать: выберите другой канал");
       // Files can't be addressed yet; don't show everyone what was meant for one.
       if (toSel.value) return notice(`файл увидят все: выберите «Кому: всем» или отправьте текст`);
       for (const file of files) {
