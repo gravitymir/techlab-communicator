@@ -36,6 +36,7 @@ use serde_json::{json, Value};
 
 mod kinds;
 mod programs;
+mod pulse;
 #[path = "../../relay.rs"]
 mod relay;
 mod service;
@@ -75,6 +76,9 @@ struct Settings {
     /// Build and install new versions of this program (default: don't).
     #[serde(default)]
     update: Option<update::Settings>,
+    /// Minutes between notes in the chat about what this machine is doing; 0: none.
+    #[serde(default = "pulse::default_every")]
+    pulse_min: u64,
 }
 
 /// The parts of a job this program needs.
@@ -107,6 +111,11 @@ struct Agent {
     cancelled: Mutex<HashSet<String>>,
     /// Titles of the jobs running now.
     running: Mutex<Vec<String>>,
+    /// Jobs taken so far, and the title of the last one.
+    taken: Mutex<(u32, String)>,
+    /// Jobs finished so far: all right, with errors.
+    finished: Mutex<(u32, u32)>,
+    pulse_min: u64,
 }
 
 /// Whether the server can be reached. An outage gets one line in the log when it
@@ -208,6 +217,9 @@ fn load(path: &Path) -> Result<Agent, String> {
         link: Mutex::new(Link::default()),
         cancelled: Mutex::new(HashSet::new()),
         running: Mutex::new(Vec::new()),
+        taken: Mutex::new((0, String::new())),
+        finished: Mutex::new((0, 0)),
+        pulse_min: settings.pulse_min,
     })
 }
 
@@ -269,20 +281,45 @@ fn run(agent: Agent) -> Result<(), String> {
         });
     }
 
+    let mut pulse = pulse::Pulse::new(agent.pulse_min, Instant::now());
+    if pulse.is_some() {
+        agent.tell(&format!("🟢 на связи, версия {}, беру {}", update::version(), agent.roles()));
+    }
+
     let mut workers: Vec<(String, thread::JoinHandle<()>)> = Vec::new();
     loop {
+        let mut nothing = false;
         workers.retain(|(_, worker)| !worker.is_finished());
         // Different kinds never run side by side: each limit assumes the whole machine.
         let current = workers.first().map(|(kind, _)| kind.clone());
         let full = current.as_ref().is_some_and(|k| workers.len() >= agent.kinds[k].parallel);
         if !full && !agent.paused.load(Ordering::Relaxed) {
             if let Some((kind, job)) = agent.claim_next(current.as_deref()) {
+                {
+                    let mut taken = agent.taken.lock().unwrap();
+                    *taken = (taken.0 + 1, job.title.clone());
+                }
                 let worker = {
                     let (agent, kind) = (agent.clone(), kind.clone());
                     thread::spawn(move || agent.work(&agent.kinds[&kind], &job))
                 };
                 workers.push((kind, worker));
                 continue; // there may be room for another one
+            }
+            nothing = agent.link.lock().unwrap().lost.is_none();
+        }
+        if let Some(pulse) = pulse.as_mut() {
+            let taken = agent.taken.lock().unwrap().clone();
+            let note = pulse.look(&pulse::Look {
+                now: Instant::now(),
+                running: workers.len(),
+                taken: (taken.0, &taken.1),
+                finished: *agent.finished.lock().unwrap(),
+                paused: agent.paused.load(Ordering::Relaxed),
+                nothing,
+            });
+            if let Some(text) = note {
+                agent.tell(&text);
             }
         }
         // Building takes the whole machine too, so only between jobs.
@@ -310,6 +347,15 @@ impl Agent {
         let reply = self.call("POST", "/api/agents/register", Some(&body)).map_err(|e| e.to_string())?;
         *self.id.lock().unwrap() = reply["agent_id"].as_str().ok_or("в ответе нет agent_id")?.to_string();
         Ok(())
+    }
+
+    /// Post a note in the chat. Work never depends on it, so a failure is only logged.
+    fn tell(&self, text: &str) {
+        let body = json!({ "author": self.name, "channel": pulse::CHANNEL, "text": text });
+        match self.call("POST", "/api/messages", Some(&body)) {
+            Ok(_) | Err(Failure::Net(_)) => {} // the latter is logged by `call`
+            Err(e) => eprintln!("отметка в чате: {e}"),
+        }
     }
 
     /// Without this the server gives our jobs to someone else.
@@ -380,6 +426,14 @@ impl Agent {
             _ => "failed",
         };
         self.report(job, status, &outcome);
+        {
+            let mut finished = self.finished.lock().unwrap();
+            match status {
+                "done" => finished.0 += 1,
+                "failed" => finished.1 += 1,
+                _ => {}
+            }
+        }
         let mut running = self.running.lock().unwrap();
         if let Some(i) = running.iter().position(|t| *t == job.title) {
             running.remove(i);
