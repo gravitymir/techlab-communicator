@@ -117,6 +117,7 @@ DATA_DIR=/var/lib/techlab cargo run
 | POST | `/api/files?name=…` | Залить файл (стрим в тело, без лимита размера) → `{file_id, size}`. |
 | GET  | `/api/files/:id` | Скачать файл (стрим). |
 | GET  | `/api/files/:id/meta` | Метаданные файла. |
+| DELETE | `/api/files/:id` | Стереть файл: загрузивший или постановщик задания, давшего этот файл. |
 
 **Поток «раздача рендера»:** оба компа `register` (renderer/worker, со своими
 адресами) → рендерер кидает `POST /api/jobs` (с `from_agent`, `target_role:worker`,

@@ -215,7 +215,7 @@ async fn main() {
             post(files::chat_upload).layer(DefaultBodyLimit::disable()),
         )
         .route("/api/chat/files/:id", get(files::chat_file))
-        .route("/api/files/:id", get(files::file_download))
+        .route("/api/files/:id", get(files::file_download).delete(files::file_delete))
         .route("/api/files/:id/meta", get(files::file_meta))
         .fallback_service(ServeDir::new("public"))
         .layer(cors)

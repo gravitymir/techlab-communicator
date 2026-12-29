@@ -15,7 +15,7 @@ use tokio_util::io::ReaderStream;
 
 use crate::agents;
 use crate::state::{
-    api_key_ok, bearer_token, free_file_name, json_error, make_message, now_ms, AppState, Attachment,
+    api_key_ok, bearer_token, free_file_name, json_error, make_message, now_ms, viewer_name, AppState, Attachment,
 };
 
 #[derive(Debug, Deserialize)]
@@ -25,7 +25,7 @@ pub struct FileQuery {
 }
 
 /// Stream a request body to disk under a new id and register it in the store.
-async fn store_body(state: &AppState, raw_name: &str, body: Body) -> Result<agents::FileMeta, Response> {
+async fn store_body(state: &AppState, raw_name: &str, owner: Option<String>, body: Body) -> Result<agents::FileMeta, Response> {
     let id = uuid::Uuid::new_v4().to_string().replace('-', "");
     let dir = state.files_dir();
     if let Err(e) = tokio::fs::create_dir_all(&dir).await {
@@ -58,7 +58,7 @@ async fn store_body(state: &AppState, raw_name: &str, body: Body) -> Result<agen
         return Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("flush: {e}")));
     }
 
-    let meta = agents::FileMeta { id, name: agents::safe_name(raw_name), size, created_ms: now_ms() };
+    let meta = agents::FileMeta { id, name: agents::safe_name(raw_name), size, created_ms: now_ms(), owner };
     state.files.lock().unwrap().push(meta.clone());
     state.save_files();
     Ok(meta)
@@ -101,7 +101,8 @@ pub async fn file_upload(
     if !api_key_ok(&state, &headers) {
         return json_error(StatusCode::UNAUTHORIZED, "нужен X-Api-Key");
     }
-    match store_body(&state, q.name.as_deref().unwrap_or("file"), body).await {
+    let owner = viewer_name(&state, &headers);
+    match store_body(&state, q.name.as_deref().unwrap_or("file"), owner, body).await {
         Ok(meta) => (
             StatusCode::CREATED,
             Json(serde_json::json!({ "file_id": meta.id, "name": meta.name, "size": meta.size })),
@@ -138,6 +139,38 @@ pub async fn file_download(
     serve_file(&state, &id, false).await
 }
 
+/// Delete a stored file before its time; see `agents::check_delete` for who may.
+pub async fn file_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Some(viewer) = viewer_name(&state, &headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "нужен вход в аккаунт или X-Api-Key с именем");
+    };
+    let Some(meta) = state.files.lock().unwrap().iter().find(|f| f.id == id).cloned() else {
+        return json_error(StatusCode::NOT_FOUND, "файл не найден");
+    };
+    let allowed = agents::check_delete(&meta, &viewer, &state.jobs.lock().unwrap());
+    match allowed {
+        Err(agents::Refusal::NotYours) => return json_error(StatusCode::FORBIDDEN, "это не ваш файл"),
+        Err(agents::Refusal::InUse) => {
+            return json_error(StatusCode::CONFLICT, "файл нужен незаконченному заданию; сначала отмените его")
+        }
+        Ok(()) => {}
+    }
+    match tokio::fs::remove_file(state.files_dir().join(&meta.id)).await {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("не удалось удалить: {e}"));
+        }
+        _ => {}
+    }
+    state.files.lock().unwrap().retain(|f| f.id != meta.id);
+    state.save_files();
+    println!("file {} deleted by {viewer}", meta.id);
+    Json(serde_json::json!({ "deleted": meta.id, "name": meta.name, "size": meta.size })).into_response()
+}
+
 // ---------- sharing in the chat (session) ----------
 
 #[derive(Debug, Deserialize)]
@@ -167,7 +200,7 @@ pub async fn chat_upload(
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    let meta = match store_body(&state, q.name.as_deref().unwrap_or("file"), body).await {
+    let meta = match store_body(&state, q.name.as_deref().unwrap_or("file"), Some(username.clone()), body).await {
         Ok(meta) => meta,
         Err(resp) => return resp,
     };

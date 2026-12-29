@@ -25,6 +25,8 @@ const USAGE: &str = "\
 
   chat --as <имя> put <путь>                              загрузить файл на сервер, напечатать его file_id
   chat --as <имя> get <file_id> [<куда>]                  скачать файл (существующий не перезапишет)
+  chat --as <имя> delete <file_id>...                     стереть с сервера свои файлы и результаты своих
+                                                          заданий, не дожидаясь срока; вернуть нельзя
 
   chat --as <имя> job --title <название> --role <вид работы> [--file <путь>]
        [--payload <файл.json или ->] [--split <от>-<до> --by <сколько>] [--retries <n>]
@@ -64,6 +66,7 @@ enum Cmd {
     Secret { id: String },
     Put { path: String },
     Get { id: String, to: Option<String> },
+    Delete { ids: Vec<String> },
     Job {
         title: String,
         role: String,
@@ -161,6 +164,7 @@ fn parse_args(args: &[String]) -> Result<(String, Cmd), String> {
         ["watch"] => Cmd::Watch { channels, all },
         ["secret", id] => Cmd::Secret { id: id.to_string() },
         ["put", path] => Cmd::Put { path: path.to_string() },
+        ["delete", ids @ ..] if !ids.is_empty() => Cmd::Delete { ids: owned(ids) },
         ["get", id] => Cmd::Get { id: id.to_string(), to: None },
         ["get", id, path] => Cmd::Get { id: id.to_string(), to: Some(path.to_string()) },
         ["job"] => Cmd::Job {
@@ -246,6 +250,19 @@ fn run(name: &str, cmd: Cmd) -> Result<(), String> {
         Cmd::Put { path } => {
             println!("{}", client.upload(&path)?);
             Ok(())
+        }
+        Cmd::Delete { ids } => {
+            let mut failed = 0;
+            for id in &ids {
+                match client.call("DELETE", &format!("/api/files/{}", relay::enc(id)), None) {
+                    Ok(res) => println!("{id}: удалён, {} ({} байт)", res["name"].as_str().unwrap_or_default(), res["size"]),
+                    Err(e) => {
+                        eprintln!("{id}: {e}");
+                        failed += 1;
+                    }
+                }
+            }
+            if failed > 0 { Err(format!("не удалено: {failed} из {}", ids.len())) } else { Ok(()) }
         }
         Cmd::Get { id, to } => {
             let http = relay::http();
@@ -687,6 +704,8 @@ mod tests {
         let fetch = Cmd::Fetch { dir: "out".into(), ids: vec!["a".into()], flat: true };
         assert_eq!(parse("--as x fetch out a --flat"), Ok(("x".into(), fetch)));
         assert_eq!(parse("--as x wait a b"), Ok(("x".into(), Cmd::Wait { ids: vec!["a".into(), "b".into()] })));
+        assert_eq!(parse("--as x delete f g"), Ok(("x".into(), Cmd::Delete { ids: vec!["f".into(), "g".into()] })));
+        assert!(parse("--as x delete").is_err());
         assert_eq!(parse("--as x get f"), Ok(("x".into(), Cmd::Get { id: "f".into(), to: None })));
         assert_eq!(parse("--as x export b.json"), Ok(("x".into(), Cmd::Export { path: "b.json".into() })));
         assert_eq!(parse("--as x import b.json"), Ok(("x".into(), Cmd::Import { path: "b.json".into(), force: false })));

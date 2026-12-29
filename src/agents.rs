@@ -13,6 +13,8 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::state::same_name;
+
 /// How long after its last heartbeat an agent is still considered "online",
 /// unless overridden by the AGENT_TTL_SECS environment variable.
 pub const DEFAULT_AGENT_TTL_SECS: u64 = 30;
@@ -98,6 +100,36 @@ pub fn expired_files(files: &[FileMeta], in_use: &HashSet<String>, now_ms: u64, 
         .collect()
 }
 
+/// Whether `viewer` may delete a file: whoever uploaded it, or whoever posted the
+/// job that produced it (or took it in, for files from before owners were kept).
+/// Never while an unfinished job needs it. The error says why not.
+pub fn check_delete(file: &FileMeta, viewer: &str, jobs: &[Job]) -> Result<(), Refusal> {
+    let produced = |j: &Job| {
+        let files = j.result["files"].as_array().into_iter().flatten();
+        // Older than the job: not its result, whatever the report claims.
+        j.created_ms <= file.created_ms && files.into_iter().any(|f| f["file_id"] == file.id.as_str())
+    };
+    let took_in = |j: &Job| j.file_id.as_deref() == Some(&file.id);
+    let mine = file.owner.as_deref().is_some_and(|o| same_name(o, viewer))
+        || jobs
+            .iter()
+            .filter(|j| j.posted_by.as_deref().is_some_and(|p| same_name(p, viewer)))
+            .any(|j| produced(j) || file.owner.is_none() && took_in(j));
+    if !mine {
+        return Err(Refusal::NotYours);
+    }
+    if jobs.iter().any(|j| is_unfinished(j) && took_in(j)) {
+        return Err(Refusal::InUse);
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Refusal {
+    NotYours,
+    InUse,
+}
+
 /// A machine or bot known to the server.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Agent {
@@ -163,6 +195,9 @@ pub struct FileMeta {
     pub name: String,
     pub size: u64,
     pub created_ms: u64,
+    /// Who uploaded it: an account or the owner of an API key.
+    #[serde(default)]
+    pub owner: Option<String>,
 }
 
 /// Sanitize a client-supplied file name down to a safe display name (we never
@@ -210,11 +245,40 @@ mod tests {
 
     #[test]
     fn only_old_unused_files_expire() {
-        let file = |id: &str, created_ms| FileMeta { id: id.into(), name: "f".into(), size: 1, created_ms };
+        let file = |id: &str, created_ms| FileMeta { id: id.into(), name: "f".into(), size: 1, created_ms, owner: None };
         let files = [file("old", 0), file("old-used", 0), file("new", 900)];
         let in_use = HashSet::from(["old-used".to_string()]);
         let gone: Vec<String> = expired_files(&files, &in_use, 1000, 500).into_iter().map(|f| f.id).collect();
         assert_eq!(gone, ["old"]);
+    }
+
+    #[test]
+    fn files_are_deleted_only_by_their_people() {
+        let file = |owner: Option<&str>| FileMeta {
+            id: "f".into(), name: "f".into(), size: 1, created_ms: 10, owner: owner.map(String::from),
+        };
+        let by = |who: &str, status: &str| Job { posted_by: Some(who.into()), ..job(status, 0) };
+        let input = |who, status| Job { file_id: Some("f".into()), ..by(who, status) };
+        let output = |who, created_ms| Job {
+            result: serde_json::json!({ "files": [{ "file_id": "f" }] }), created_ms, ..by(who, "done")
+        };
+        let no = |r| Err::<(), _>(r);
+        // The uploader, whatever the case of the name; nobody else.
+        assert_eq!(check_delete(&file(Some("anime")), "Anime", &[]), Ok(()));
+        assert_eq!(check_delete(&file(Some("anime")), "dell", &[]), no(Refusal::NotYours));
+        assert_eq!(check_delete(&file(None), "dell", &[]), no(Refusal::NotYours));
+        // Not from under a job that still needs it.
+        for status in ["open", "claimed"] {
+            assert_eq!(check_delete(&file(Some("anime")), "anime", &[input("x", status)]), no(Refusal::InUse));
+        }
+        assert_eq!(check_delete(&file(Some("anime")), "anime", &[input("x", "done")]), Ok(()));
+        // A result belongs to the poster of the job too, but not a file older than the job.
+        assert_eq!(check_delete(&file(Some("dell")), "anime", &[output("anime", 5)]), Ok(()));
+        assert_eq!(check_delete(&file(Some("dell")), "anime", &[output("anime", 11)]), no(Refusal::NotYours));
+        assert_eq!(check_delete(&file(Some("dell")), "x", &[output("anime", 5)]), no(Refusal::NotYours));
+        // Naming someone's file as an input doesn't make it yours, unless nobody owns it.
+        assert_eq!(check_delete(&file(Some("dell")), "x", &[input("x", "done")]), no(Refusal::NotYours));
+        assert_eq!(check_delete(&file(None), "anime", &[input("anime", "done")]), Ok(()));
     }
 
     #[test]

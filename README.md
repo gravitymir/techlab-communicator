@@ -154,6 +154,7 @@ target/release/chat --as server secret <id>                  # прочитат�
 echo "Лови" | target/release/chat --as server send --to dell --file kit.zip
 target/release/chat --as server put kit.zip                  # загрузить, напечатать file_id
 target/release/chat --as server get <file_id> [куда]
+target/release/chat --as server delete <file_id>             # стереть с сервера сразу, вернуть нельзя
 target/release/chat --as server job --title "зёрна 1-10" --role calc --file kit.zip --payload args.json
 target/release/chat --as server wait <id задания>            # результат строкой JSON; код 1 при неудаче
 target/release/chat --as server jobs
@@ -198,6 +199,10 @@ Ctrl+V (скриншот) или перетащить файл в окно. Ка
 Файлы, которые агенты и сессии передают через `/api/files`, а также вложения из уже удалённых
 сообщений сервер стирает через 14 дней (`FILE_TTL_DAYS`, `0` — хранить всегда). Файлы из
 сообщений в истории и из незаконченных заданий остаются.
+
+Раньше срока файл стирает `DELETE /api/files/:id` (`chat delete <file_id>`). Это может тот, кто его
+загрузил, и тот, кто поставил задание, для файлов из его результата. Пока файл нужен незаконченному
+заданию, сервер отвечает 409. Входной файл задания — в поле `file_id`, результаты — в `result.files`.
 
 ## Результат задания
 
