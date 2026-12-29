@@ -16,7 +16,9 @@ mod relay;
 const USAGE: &str = "\
 Коммуникатор из командной строки.
 
-  chat --as <имя> watch                                   ждать личные сообщения, по строке JSON на каждое
+  chat --as <имя> watch [--channel <канал>]... [--all]    ждать сообщения, по строке JSON на каждое
+                                                          без параметров — только личные; --channel добавляет канал,
+                                                          --all — все каналы. Свои сообщения в каналах не показываются
   chat --as <имя> send [--to <кому>] [--channel <канал>] [--secret] [--file <путь>]
                                                           отправить текст из stdin (без --to увидят все)
   chat --as <имя> secret <id>                             прочитать одноразовый секрет (второй раз не выйдет)
@@ -57,7 +59,7 @@ const MAX_PARTS: u32 = 200;
 
 #[derive(Debug, PartialEq)]
 enum Cmd {
-    Watch,
+    Watch { channels: Vec<String>, all: bool },
     Send { to: Option<String>, channel: Option<String>, secret: bool, file: Option<String> },
     Secret { id: String },
     Put { path: String },
@@ -101,10 +103,11 @@ fn main() {
 }
 
 fn parse_args(args: &[String]) -> Result<(String, Cmd), String> {
-    let (mut name, mut to, mut channel, mut secret) = (None, None, None, false);
+    let (mut name, mut to, mut secret) = (None, None, false);
+    let mut channels: Vec<String> = Vec::new();
     let (mut file, mut title, mut role, mut payload) = (None, None, None, None);
     let (mut split, mut by, mut retries) = (None, None, 0);
-    let (mut force, mut flat) = (false, false);
+    let (mut force, mut flat, mut all) = (false, false, false);
     let mut flags: Vec<&str> = Vec::new();
     let mut words: Vec<&str> = Vec::new();
     let mut it = args.iter();
@@ -113,7 +116,7 @@ fn parse_args(args: &[String]) -> Result<(String, Cmd), String> {
         match arg.as_str() {
             "--as" => name = Some(value()?),
             "--to" => to = Some(value()?),
-            "--channel" => channel = Some(value()?),
+            "--channel" => channels.push(value()?),
             "--secret" => secret = true,
             "--file" => file = Some(value()?),
             "--title" => title = Some(value()?),
@@ -124,6 +127,7 @@ fn parse_args(args: &[String]) -> Result<(String, Cmd), String> {
             "--retries" => retries = number(&value()?)?,
             "--force" => force = true,
             "--flat" => flat = true,
+            "--all" => all = true,
             flag if flag.starts_with("--") => return Err(format!("неизвестный параметр {flag}")),
             word => words.push(word),
         }
@@ -139,6 +143,7 @@ fn parse_args(args: &[String]) -> Result<(String, Cmd), String> {
     // Don't silently drop a misplaced flag.
     let allowed: &[&str] = match words.first() {
         Some(&"send") => &["--to", "--channel", "--secret", "--file"],
+        Some(&"watch") => &["--channel", "--all"],
         Some(&"job") => &["--title", "--role", "--file", "--payload", "--split", "--by", "--retries"],
         Some(&"fetch") => &["--flat"],
         Some(&"import") => &["--force"],
@@ -150,8 +155,10 @@ fn parse_args(args: &[String]) -> Result<(String, Cmd), String> {
     let owned = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let cmd = match words.as_slice() {
         ["send"] if secret && to.is_none() => return Err("секрету нужен получатель: --to <кому>".into()),
-        ["send"] => Cmd::Send { to, channel, secret, file },
-        ["watch"] => Cmd::Watch,
+        ["send"] if channels.len() > 1 => return Err("у сообщения один канал: --channel указан несколько раз".into()),
+        ["send"] => Cmd::Send { to, channel: channels.into_iter().next(), secret, file },
+        ["watch"] if all && !channels.is_empty() => return Err("--all и --channel вместе не нужны: --all уже берёт все каналы".into()),
+        ["watch"] => Cmd::Watch { channels, all },
         ["secret", id] => Cmd::Secret { id: id.to_string() },
         ["put", path] => Cmd::Put { path: path.to_string() },
         ["get", id] => Cmd::Get { id: id.to_string(), to: None },
@@ -217,7 +224,7 @@ fn run(name: &str, cmd: Cmd) -> Result<(), String> {
         key: key.trim().to_string(),
     };
     match cmd {
-        Cmd::Watch => watch(&client, name, &data.join(format!("{name}-seen.json"))),
+        Cmd::Watch { channels, all } => watch(&client, name, &data.join(format!("{name}-seen.json")), &channels, all),
         Cmd::Send { to, channel, secret, file } => {
             let text = read_stdin()?;
             let part = if secret { "secret" } else { "text" };
@@ -518,7 +525,7 @@ fn has_worker(agents: &Value, role: &str) -> bool {
 
 /// Print every new message addressed to `name`, one JSON object per line.
 /// Only returns when nobody reads the output any more.
-fn watch(client: &Client, name: &str, seen_path: &Path) -> Result<(), String> {
+fn watch(client: &Client, name: &str, seen_path: &Path, channels: &[String], all: bool) -> Result<(), String> {
     let mut seen: BTreeSet<String> = match std::fs::read_to_string(seen_path) {
         Ok(raw) => serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", seen_path.display()))?,
         Err(_) => BTreeSet::new(),
@@ -537,7 +544,7 @@ fn watch(client: &Client, name: &str, seen_path: &Path) -> Result<(), String> {
                     emit(&json!({ "info": "чат снова читается" }))?;
                 }
                 failures = 0;
-                let mine = addressed_to(&messages, name);
+                let mine = for_me(&messages, name, channels, all);
                 let fresh: Vec<&&Value> = mine.iter().filter(|m| !seen.contains(id_of(m))).collect();
                 if !fresh.is_empty() {
                     for m in fresh {
@@ -564,13 +571,23 @@ fn id_of(message: &Value) -> &str {
     message["id"].as_str().unwrap_or_default()
 }
 
-fn addressed_to<'a>(messages: &'a Value, name: &str) -> Vec<&'a Value> {
+/// Messages this watcher should print: personal ones, plus the channels it was
+/// asked for. Own posts in a channel are left out: a watcher that echoed itself
+/// would report its own notes as news.
+fn for_me<'a>(messages: &'a Value, name: &str, channels: &[String], all: bool) -> Vec<&'a Value> {
     let name = name.to_lowercase();
     messages
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|m| m["to"].as_str().is_some_and(|to| to.to_lowercase() == name))
+        .filter(|m| match m["to"].as_str() {
+            // Addressed to somebody: personal, and the channel it sits in does not matter.
+            Some(to) => to.to_lowercase() == name,
+            // Nobody in particular: a channel post. Show it if this watcher asked for
+            // that channel, but never its own — its notes would come back as news.
+            None => m["channel"].as_str().is_some_and(|c| all || channels.iter().any(|w| w.to_lowercase() == c.to_lowercase()))
+                && !m["from"].as_str().is_some_and(|f| f.to_lowercase() == name),
+        })
         .collect()
 }
 
@@ -644,7 +661,12 @@ mod tests {
 
     #[test]
     fn commands_are_parsed() {
-        assert_eq!(parse("--as server watch"), Ok(("server".into(), Cmd::Watch)));
+        assert_eq!(parse("--as server watch"), Ok(("server".into(), Cmd::Watch { channels: vec![], all: false })));
+        let seen = Cmd::Watch { channels: vec!["ферма".into(), "пульс".into()], all: false };
+        assert_eq!(parse("--as server watch --channel ферма --channel пульс"), Ok(("server".into(), seen)));
+        assert_eq!(parse("--as server watch --all"), Ok(("server".into(), Cmd::Watch { channels: vec![], all: true })));
+        assert!(parse("--as server watch --all --channel ферма").is_err());
+        assert!(parse("--as server send --channel a --channel b").is_err());
         let send = Cmd::Send { to: Some("dell".into()), channel: None, secret: true, file: None };
         assert_eq!(parse("--as server send --to dell --secret"), Ok(("server".into(), send)));
         assert_eq!(parse("--as server secret ab-1"), Ok(("server".into(), Cmd::Secret { id: "ab-1".into() })));
@@ -692,8 +714,29 @@ mod tests {
             { "id": "2", "author": "fake", "from": "dell", "to": "Server", "text": "лично", "channel": "общий" },
             { "id": "3", "author": "dell", "to": "Andrey", "text": "не нам" },
         ]);
-        let mine = addressed_to(&all, "server");
+        let mine = for_me(&all, "server", &[], false);
         assert_eq!(mine.len(), 1);
         assert_eq!(event(mine[0]), json!({ "id": "2", "from": "dell", "text": "лично", "channel": "общий" }));
+    }
+
+    #[test]
+    fn channels_come_only_when_asked() {
+        let all = json!([
+            { "id": "1", "from": "gravicad", "text": "в ферму", "channel": "ферма" },
+            { "id": "2", "from": "dell", "text": "своя запись", "channel": "ферма" },
+            { "id": "3", "from": "dell", "text": "сердцебиение", "channel": "пульс" },
+            { "id": "4", "from": "gravicad", "to": "Dell", "text": "лично", "channel": "общий" },
+        ]);
+        // Without --channel only the personal one, exactly as before.
+        let ids = |v: Vec<&Value>| v.iter().map(|m| id_of(m).to_string()).collect::<Vec<_>>();
+        assert_eq!(ids(for_me(&all, "dell", &[], false)), ["4"]);
+        // A named channel adds its posts, but not the watchers own.
+        assert_eq!(ids(for_me(&all, "dell", &["ферма".to_string()], false)), ["1", "4"]);
+        // Channel names ignore case, Cyrillic included.
+        assert_eq!(ids(for_me(&all, "dell", &["Ферма".to_string()], false)), ["1", "4"]);
+        // --all takes every channel; own posts stay out.
+        assert_eq!(ids(for_me(&all, "dell", &[], true)), ["1", "4"]);
+        // Somebody elses watcher sees its own personal mail and its own posts are theirs to skip.
+        assert_eq!(ids(for_me(&all, "gravicad", &["ферма".to_string()], false)), ["2"]);
     }
 }
