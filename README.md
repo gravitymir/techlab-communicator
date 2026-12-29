@@ -148,6 +148,7 @@ heartbeat. Повторная регистрация под тем же имен
 ```bash
 cargo build --release --bin chat
 target/release/chat --as server watch                        # по строке JSON на каждое личное сообщение
+target/release/chat --as server watch --channel ферма        # и записи канала; --channel можно повторять, --all — все каналы
 echo "Привет" | target/release/chat --as server send --to dell
 target/release/chat --as server secret <id>                  # прочитать одноразовый секрет
 echo "Лови" | target/release/chat --as server send --to dell --file kit.zip
@@ -160,6 +161,9 @@ target/release/chat --as server jobs
 
 Ключ программа берёт из `data/<имя>-key.txt`, адрес сервера — из `SERVER` (по умолчанию
 `http://localhost:4000`). Пока работает `watch`, пересобрать `chat` на Windows нельзя: файл занят.
+
+Свои записи в каналах `watch` не показывает. При первом запуске с каналом он выдаёт всё, что там уже есть.
+У записи канала вместо проверенного `from` стоит `author`: это подпись, её может вписать любой владелец ключа.
 
 #### Бэкап состояния: `export` / `import`
 

@@ -550,7 +550,7 @@ fn watch(client: &Client, name: &str, seen_path: &Path, channels: &[String], all
                     for m in fresh {
                         emit(&event(m))?;
                     }
-                    seen = mine.iter().map(|m| id_of(m).to_string()).collect();
+                    seen = remember(&seen, &messages, &mine);
                     let json = serde_json::to_string(&seen).map_err(|e| e.to_string())?;
                     if let Err(e) = std::fs::write(seen_path, json) {
                         eprintln!("warn: {}: {e}", seen_path.display());
@@ -586,15 +586,24 @@ fn for_me<'a>(messages: &'a Value, name: &str, channels: &[String], all: bool) -
             // Nobody in particular: a channel post. Show it if this watcher asked for
             // that channel, but never its own — its notes would come back as news.
             None => m["channel"].as_str().is_some_and(|c| all || channels.iter().any(|w| w.to_lowercase() == c.to_lowercase()))
-                && !m["from"].as_str().is_some_and(|f| f.to_lowercase() == name),
+                && !m["from"].as_str().or(m["author"].as_str()).is_some_and(|f| f.to_lowercase() == name),
         })
         .collect()
 }
 
-/// What a watcher needs to know. `from` is verified by the server; `author` is
-/// left out because a bot can write anything there.
+/// What has been shown, as long as the server still has it. Includes what an earlier
+/// run with other channels showed, so that changing them doesn't bring it all back.
+fn remember(seen: &BTreeSet<String>, messages: &Value, shown: &[&Value]) -> BTreeSet<String> {
+    let still_there = messages.as_array().into_iter().flatten().map(id_of).filter(|id| seen.contains(*id));
+    still_there.chain(shown.iter().map(|m| id_of(m))).map(String::from).collect()
+}
+
+/// What a watcher needs to know. `from` is verified by the server, but only personal
+/// messages have it. In a channel post there is just `author`, where a bot can write
+/// anything, so it is passed on under its own name and never for a personal message.
 fn event(message: &Value) -> Value {
-    pick(message, &["id", "from", "channel", "text", "secret", "file"])
+    let sender = if message["to"].is_null() { "author" } else { "from" };
+    pick(message, &["id", sender, "channel", "text", "secret", "file"])
 }
 
 /// The listed fields that are there and not null.
@@ -720,13 +729,24 @@ mod tests {
     }
 
     #[test]
+    fn shown_messages_are_remembered_across_channel_choices() {
+        let all = json!([{ "id": "1", "channel": "ферма" }, { "id": "2", "to": "dell" }, { "id": "3", "channel": "пульс" }]);
+        let seen: BTreeSet<String> = ["1", "gone"].map(String::from).into();
+        // "1" was shown when "ферма" was watched; "3" never was; "gone" left the server.
+        let now = remember(&seen, &all, &for_me(&all, "dell", &[], false));
+        assert_eq!(now, ["1", "2"].map(String::from).into());
+    }
+
+    #[test]
     fn channels_come_only_when_asked() {
         let all = json!([
-            { "id": "1", "from": "gravicad", "text": "в ферму", "channel": "ферма" },
-            { "id": "2", "from": "dell", "text": "своя запись", "channel": "ферма" },
-            { "id": "3", "from": "dell", "text": "сердцебиение", "channel": "пульс" },
+            // The server gives channel posts an author, but no verified `from`.
+            { "id": "1", "author": "gravicad", "text": "в ферму", "channel": "ферма" },
+            { "id": "2", "author": "dell", "text": "своя запись", "channel": "ферма" },
+            { "id": "3", "author": "dell", "text": "сердцебиение", "channel": "пульс" },
             { "id": "4", "from": "gravicad", "to": "Dell", "text": "лично", "channel": "общий" },
         ]);
+        assert_eq!(event(&all[0]), json!({ "id": "1", "author": "gravicad", "text": "в ферму", "channel": "ферма" }));
         // Without --channel only the personal one, exactly as before.
         let ids = |v: Vec<&Value>| v.iter().map(|m| id_of(m).to_string()).collect::<Vec<_>>();
         assert_eq!(ids(for_me(&all, "dell", &[], false)), ["4"]);
