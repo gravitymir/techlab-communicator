@@ -154,6 +154,7 @@ target/release/chat --as server secret <id>                  # прочитат�
 echo "Лови" | target/release/chat --as server send --to dell --file kit.zip
 target/release/chat --as server put kit.zip                  # загрузить, напечатать file_id
 target/release/chat --as server get <file_id> [куда]
+target/release/chat --as server files                        # какие файлы можно стереть и от каких они заданий
 target/release/chat --as server delete <file_id>             # стереть с сервера сразу, вернуть нельзя
 target/release/chat --as server job --title "зёрна 1-10" --role calc --file kit.zip --payload args.json
 target/release/chat --as server wait <id задания>            # результат строкой JSON; код 1 при неудаче
@@ -203,6 +204,26 @@ Ctrl+V (скриншот) или перетащить файл в окно. Ка
 Раньше срока файл стирает `DELETE /api/files/:id` (`chat delete <file_id>`). Это может тот, кто его
 загрузил, и тот, кто поставил задание, для файлов из его результата. Пока файл нужен незаконченному
 заданию, сервер отвечает 409. Входной файл задания — в поле `file_id`, результаты — в `result.files`.
+Список того, что можно стереть, даёт `GET /api/files` (`chat files`): для каждого файла видно, от какого
+он задания (`job.title`), кто его поставил (`job.posted_by`) и нужен ли файл ещё (`in_use`). Тот, кто
+считал чужое задание, тоже увидит его результаты: без спроса у `posted_by` их лучше не стирать.
+
+## Объявления о новых версиях
+
+Сервер раз в минуту (`REPO_POLL_SECS`, `0` — выключить) смотрит ветки репозиториев из
+`data/repos.json` и пишет в `ферма` от имени `github`, когда там появились новые коммиты:
+
+```json
+[
+  { "name": "GraviCAD", "url": "https://github.com/gravitymir/GraviCAD" },
+  { "name": "engine", "url": "https://github.com/gravitymir/claude3DAnime", "branch": "master" }
+]
+```
+
+Файл перечитывается каждый раз, перезапуск не нужен. Только публичные адреса: пароль сервер не
+спрашивает. О новом в списке репозитории первое объявление будет при следующем push. Что уже
+объявлено, помнит копия истории в `data/repos/`, поэтому push во время простоя сервера не потеряется.
+Нужен `git` в `PATH`.
 
 ## Результат задания
 

@@ -100,25 +100,56 @@ pub fn expired_files(files: &[FileMeta], in_use: &HashSet<String>, now_ms: u64, 
         .collect()
 }
 
+/// The file is a result of the job.
+fn produced(job: &Job, file: &FileMeta) -> bool {
+    let files = job.result["files"].as_array().into_iter().flatten();
+    // Older than the job: not its result, whatever the report claims.
+    job.created_ms <= file.created_ms && files.into_iter().any(|f| f["file_id"] == file.id.as_str())
+}
+
+/// The file is the input of the job.
+fn took_in(job: &Job, file: &FileMeta) -> bool {
+    job.file_id.as_deref() == Some(&file.id)
+}
+
+/// The files `viewer` may delete (now, or once the job that needs them ends),
+/// oldest first, each with the job it came from or, failing that, last went to.
+pub fn files_of(files: &[FileMeta], viewer: &str, jobs: &[Job]) -> Vec<serde_json::Value> {
+    let mut mine = Vec::new();
+    for file in files {
+        let allowed = check_delete(file, viewer, jobs);
+        if allowed == Err(Refusal::NotYours) {
+            continue;
+        }
+        let job = jobs
+            .iter()
+            .find(|j| produced(j, file))
+            .map(|j| (j, "result"))
+            .or_else(|| jobs.iter().rev().find(|j| took_in(j, file)).map(|j| (j, "input")));
+        mine.push(serde_json::json!({
+            "id": file.id, "name": file.name, "size": file.size, "created_ms": file.created_ms,
+            "owner": file.owner, "in_use": allowed.is_err(),
+            "job": job.map(|(j, role)| serde_json::json!({
+                "id": j.id, "title": j.title, "status": j.status, "posted_by": j.posted_by, "file_is": role,
+            })),
+        }));
+    }
+    mine
+}
+
 /// Whether `viewer` may delete a file: whoever uploaded it, or whoever posted the
 /// job that produced it (or took it in, for files from before owners were kept).
 /// Never while an unfinished job needs it. The error says why not.
 pub fn check_delete(file: &FileMeta, viewer: &str, jobs: &[Job]) -> Result<(), Refusal> {
-    let produced = |j: &Job| {
-        let files = j.result["files"].as_array().into_iter().flatten();
-        // Older than the job: not its result, whatever the report claims.
-        j.created_ms <= file.created_ms && files.into_iter().any(|f| f["file_id"] == file.id.as_str())
-    };
-    let took_in = |j: &Job| j.file_id.as_deref() == Some(&file.id);
     let mine = file.owner.as_deref().is_some_and(|o| same_name(o, viewer))
         || jobs
             .iter()
             .filter(|j| j.posted_by.as_deref().is_some_and(|p| same_name(p, viewer)))
-            .any(|j| produced(j) || file.owner.is_none() && took_in(j));
+            .any(|j| produced(j, file) || file.owner.is_none() && took_in(j, file));
     if !mine {
         return Err(Refusal::NotYours);
     }
-    if jobs.iter().any(|j| is_unfinished(j) && took_in(j)) {
+    if jobs.iter().any(|j| is_unfinished(j) && took_in(j, file)) {
         return Err(Refusal::InUse);
     }
     Ok(())
@@ -279,6 +310,28 @@ mod tests {
         // Naming someone's file as an input doesn't make it yours, unless nobody owns it.
         assert_eq!(check_delete(&file(Some("dell")), "x", &[input("x", "done")]), no(Refusal::NotYours));
         assert_eq!(check_delete(&file(None), "anime", &[input("anime", "done")]), Ok(()));
+    }
+
+    #[test]
+    fn a_file_list_shows_only_ones_own_files_and_their_jobs() {
+        let file = |id: &str, owner: &str| FileMeta {
+            id: id.into(), name: id.into(), size: 1, created_ms: 10, owner: Some(owner.into()),
+        };
+        let files = [file("pack", "anime"), file("film", "dell"), file("other", "gravicad")];
+        let film = Job {
+            posted_by: Some("anime".into()),
+            file_id: Some("pack".into()),
+            result: serde_json::json!({ "files": [{ "file_id": "film" }] }),
+            ..job("claimed", 0)
+        };
+        let list = |who| files_of(&files, who, std::slice::from_ref(&film));
+        let ids = |who| list(who).iter().map(|f| f["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(ids("anime"), ["pack", "film"]);
+        assert_eq!(ids("dell"), ["film"]);
+        assert!(ids("x").is_empty());
+        let anime = list("anime");
+        assert_eq!((&anime[0]["in_use"], &anime[0]["job"]["file_is"]), (&true.into(), &"input".into()));
+        assert_eq!((&anime[1]["in_use"], &anime[1]["job"]["file_is"]), (&false.into(), &"result".into()));
     }
 
     #[test]

@@ -112,6 +112,16 @@ pub async fn file_upload(
     }
 }
 
+/// The caller's own files; see `agents::files_of`.
+pub async fn file_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some(viewer) = viewer_name(&state, &headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "нужен вход в аккаунт или X-Api-Key с именем");
+    };
+    let files = state.files.lock().unwrap().clone();
+    let list = agents::files_of(&files, &viewer, &state.jobs.lock().unwrap());
+    Json(list).into_response()
+}
+
 /// Metadata for a relayed file.
 pub async fn file_meta(
     State(state): State<Arc<AppState>>,

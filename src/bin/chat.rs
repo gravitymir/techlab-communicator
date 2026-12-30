@@ -25,6 +25,8 @@ const USAGE: &str = "\
 
   chat --as <имя> put <путь>                              загрузить файл на сервер, напечатать его file_id
   chat --as <имя> get <file_id> [<куда>]                  скачать файл (существующий не перезапишет)
+  chat --as <имя> files                                   файлы, которые можно стереть: свои и результаты своих
+                                                          заданий, по строке JSON (от какого задания, чьего)
   chat --as <имя> delete <file_id>...                     стереть с сервера свои файлы и результаты своих
                                                           заданий, не дожидаясь срока; вернуть нельзя
 
@@ -67,6 +69,7 @@ enum Cmd {
     Put { path: String },
     Get { id: String, to: Option<String> },
     Delete { ids: Vec<String> },
+    Files,
     Job {
         title: String,
         role: String,
@@ -165,6 +168,7 @@ fn parse_args(args: &[String]) -> Result<(String, Cmd), String> {
         ["secret", id] => Cmd::Secret { id: id.to_string() },
         ["put", path] => Cmd::Put { path: path.to_string() },
         ["delete", ids @ ..] if !ids.is_empty() => Cmd::Delete { ids: owned(ids) },
+        ["files"] => Cmd::Files,
         ["get", id] => Cmd::Get { id: id.to_string(), to: None },
         ["get", id, path] => Cmd::Get { id: id.to_string(), to: Some(path.to_string()) },
         ["job"] => Cmd::Job {
@@ -328,6 +332,12 @@ fn run(name: &str, cmd: Cmd) -> Result<(), String> {
             if failed > 0 { Err(format!("не отменено: {failed}")) } else { Ok(()) }
         }
         Cmd::Fetch { dir, ids, flat } => fetch(&client, Path::new(&dir), &ids, flat),
+        Cmd::Files => {
+            for file in client.call("GET", "/api/files", None)?.as_array().into_iter().flatten() {
+                emit(file)?;
+            }
+            Ok(())
+        }
         Cmd::Jobs => {
             for job in client.call("GET", "/api/jobs", None)?.as_array().into_iter().flatten() {
                 emit(&job_line(job))?;

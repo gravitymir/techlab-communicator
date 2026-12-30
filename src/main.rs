@@ -28,6 +28,7 @@ mod chat;
 mod files;
 mod passkey;
 mod passkey_routes;
+mod releases;
 mod state;
 
 use state::{load_json, AppState, ChatMessage, User};
@@ -170,6 +171,15 @@ async fn main() {
         });
     }
 
+    // Announce new versions of the repositories in repos.json.
+    let repo_poll_secs = std::env::var("REPO_POLL_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(releases::DEFAULT_POLL_SECS);
+    if repo_poll_secs > 0 {
+        tokio::spawn(releases::run(state.clone(), std::time::Duration::from_secs(repo_poll_secs)));
+    }
+
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
@@ -207,7 +217,7 @@ async fn main() {
         // file relay (fallback transport) — no body size limit on upload
         .route(
             "/api/files",
-            post(files::file_upload).layer(DefaultBodyLimit::disable()),
+            post(files::file_upload).layer(DefaultBodyLimit::disable()).get(files::file_list),
         )
         // sharing files in the chat (logged-in people, e.g. phone <-> computer)
         .route(
